@@ -676,7 +676,10 @@ struct ShareSpec {
     card: ModelCard,
     verified: bool,
     source: String,
-    /// Non-empty = byte-identical vendor mirror; see `OriginBlock::upstream`.
+    /// Non-empty = a mirror: a vendor's artifact, a directory listing, or a
+    /// provider import ("<provider>:<repo>@<revision>"). See
+    /// `OriginBlock::upstream`. Everything written into a mirror's directory
+    /// must be the same on every Orb.
     upstream: String,
     /// Credit the share to the signed-in publisher identity (the default).
     /// False = signed by this Orb's key alone, with no name attached.
@@ -684,6 +687,11 @@ struct ShareSpec {
     /// For an import from a provider: what the provider published for these
     /// files, and when this Orb read it. None for everything else.
     provider_record: Option<(upstream::UpstreamRecord, i64)>,
+    /// The card written INTO the directory, when it must differ from the one
+    /// on the catalog entry: a mirror's directory may hold only what every Orb
+    /// would write for the same revision, while the entry (which is not part
+    /// of the CID) can still describe the model in full. None = the same card.
+    card_in_dir: Option<ModelCard>,
 }
 
 /// Write model-card.json (manifest + origin statement) into `dir` and return
@@ -698,12 +706,12 @@ fn prepare_share(dir: &std::path::Path, spec: ShareSpec, known: &HashMap<String,
         .cloned()
         .ok_or("nothing to share — the model directory is empty")?;
     let total: u64 = files.iter().map(|f| f.size).sum();
-    let vendor_mirror = !spec.upstream.is_empty();
-    // A vendor mirror must hash identically on every Orb: no clock, no Orb id.
-    let now = if vendor_mirror { 0 } else { epoch_ms() };
+    let mirror = !spec.upstream.is_empty();
+    // A mirror must hash identically on every Orb: no clock, no Orb id.
+    let now = if mirror { 0 } else { epoch_ms() };
     let (origin_id, origin_label) = crate::fleet::identity();
 
-    let origin = if vendor_mirror {
+    let origin = if mirror {
         OriginBlock { upstream: spec.upstream.clone(), ..Default::default() }
     } else {
         let digest =
@@ -724,14 +732,17 @@ fn prepare_share(dir: &std::path::Path, spec: ShareSpec, known: &HashMap<String,
     // What the provider published, and this Orb's signed statement that it
     // saw it. The record may only speak about files that are in this share.
     let (upstream_record, witnesses) = match spec.provider_record {
-        Some((rec, seen_ms)) if !vendor_mirror => {
+        Some((rec, seen_ms)) => {
             if !rec.within(&files) {
                 return Err("the upstream record does not match the files being shared".into());
             }
-            let witness = upstream::sign_witness(&rec, seen_ms, spec.identity);
+            // "I saw the provider publish these hashes" is this Orb's own
+            // statement whether the model is shared as a mirror or as its own
+            // publication, so it is credited the same way in both.
+            let witness = upstream::sign_witness(&rec, seen_ms, true);
             (Some(rec), witness.into_iter().collect::<Vec<_>>())
         }
-        _ => (None, Vec::new()),
+        None => (None, Vec::new()),
     };
 
     let mut doc = json!({
@@ -740,19 +751,22 @@ fn prepare_share(dir: &std::path::Path, spec: ShareSpec, known: &HashMap<String,
         "file": primary.path,
         "size_bytes": total,
         "sha256": primary.sha256,
-        "card": spec.card,
+        "card": spec.card_in_dir.as_ref().unwrap_or(&spec.card),
         "verified": spec.verified,
         "source": spec.source,
         "files": files,
         "origin": origin,
         "created_ms": now,
     });
-    if !vendor_mirror {
+    if !mirror {
         doc["shared_by"] = json!({"id": origin_id, "label": origin_label});
     }
     if let Some(rec) = &upstream_record {
+        // The record names nothing specific to this Orb, so it belongs in a
+        // mirror's card too. The witness does (a key, a time): in a mirror it
+        // travels on the catalog entry only.
         doc["upstream_record"] = json!(rec);
-        if !witnesses.is_empty() {
+        if !mirror && !witnesses.is_empty() {
             doc["witnesses"] = json!(witnesses);
         }
     }
@@ -781,13 +795,13 @@ fn prepare_share(dir: &std::path::Path, spec: ShareSpec, known: &HashMap<String,
 /// `prepare_share`, then add the directory to IPFS (pinned) and sign the entry.
 /// Every origination path ends here, so every model is shared the same way.
 fn finalize_share(dir: &std::path::Path, spec: ShareSpec, known: &HashMap<String, String>) -> Result<ModelEntry, String> {
-    let vendor_mirror = !spec.upstream.is_empty();
+    let mirror = !spec.upstream.is_empty();
     let identity = spec.identity;
     let mut entry = prepare_share(dir, spec, known)?;
     let d = dir.to_string_lossy().to_string();
-    // Vendor mirrors pin the import parameters so the CID is the same on every
-    // Orb regardless of kubo version or config defaults.
-    let cid = if vendor_mirror {
+    // Mirrors pin the import parameters so the CID is the same on every Orb
+    // regardless of kubo version or config defaults.
+    let cid = if mirror {
         run_script(&["add-fixed", &d]).or_else(|_| run_script(&["add", &d]))?
     } else {
         run_script(&["add", &d])?
@@ -804,7 +818,7 @@ fn finalize_share(dir: &std::path::Path, spec: ShareSpec, known: &HashMap<String
         origin_key: entry.pub_key.clone(),
         origin_identity: entry_identity(&entry),
         origin_ok: entry_sig_ok(&entry),
-        upstream: if vendor_mirror { "local".into() } else { String::new() },
+        upstream: if mirror { "local".into() } else { String::new() },
         checked_ms: epoch_ms(),
         ..Default::default()
     });
@@ -1231,6 +1245,39 @@ fn catalog_add(mut entry: ModelEntry) {
     catalog_add_raw(entry);
 }
 
+/// What a mirror this Orb just built adds to a catalog entry it already has
+/// for the same CID: its upstream record if the entry had none, and this Orb's
+/// witness. Nothing else moves — the entry may have come from another Orb and
+/// keeps its own name, time and signature. Returns whether anything changed.
+fn merge_mirror(have: &mut ModelEntry, built: &ModelEntry) -> bool {
+    let before = (have.upstream_record.clone(), have.witnesses.clone());
+    if have.upstream_record.is_none() {
+        have.upstream_record = built.upstream_record.clone();
+    }
+    if have.upstream_record == built.upstream_record {
+        if let Some(rec) = &have.upstream_record {
+            have.witnesses = upstream::valid_witnesses(rec, &[have.witnesses.clone(), built.witnesses.clone()].concat());
+        }
+    }
+    before != (have.upstream_record.clone(), have.witnesses.clone())
+}
+
+/// Catalog a mirror this Orb built from a provider. Every Orb that mirrors
+/// the same revision builds the same CID, so this Orb may already hold it —
+/// downloaded from one of them. Then the entry stays and gains this Orb's
+/// witness: it has now seen the provider publish these hashes itself.
+fn catalog_add_mirror(entry: ModelEntry) {
+    let mut entries = read_catalog();
+    match entries.iter_mut().find(|e| e.cid == entry.cid) {
+        Some(have) => {
+            if merge_mirror(have, &entry) {
+                let _ = write_catalog(&entries);
+            }
+        }
+        None => catalog_add(entry),
+    }
+}
+
 // ── Per-source auth tokens (optional; for gated / mature-content pulls) ──────
 // A user can register a token per model host — HuggingFace (gated repos),
 // Civitai (gated + mature "red" content), Ollama — so the importer authenticates
@@ -1629,7 +1676,7 @@ pub async fn upload_model(
         card,
         verified: false,
         source: String::new(),
-        upstream: String::new(), identity: true, provider_record: None,
+        upstream: String::new(), identity: true, provider_record: None, card_in_dir: None,
     };
     let known: HashMap<String, String> = [(safe_file, sha256_hex)].into_iter().collect();
 
@@ -2004,21 +2051,7 @@ pub async fn fetch_model(
         // "Verified against the upstream hash" is a claim. Keep it only when it
         // is part of what the origin signed; otherwise it is just a flag a peer
         // set, and re-announcing it from here would launder it.
-        let mut entry = req.entry;
-        entry.verified = check.origin_ok && check.claims_verified;
-        if check.origin_ok {
-            entry.source = check.source.clone();
-        }
-        // The upstream record comes from the card inside the directory that
-        // was just checked, never from the request. Witnesses the caller
-        // passed along are other publishers' statements: kept when their
-        // signatures hold for that same record.
-        let heard = if entry.upstream_record == check.upstream_record { std::mem::take(&mut entry.witnesses) } else { Vec::new() };
-        entry.upstream_record = check.upstream_record.clone();
-        entry.witnesses = match &entry.upstream_record {
-            Some(rec) => upstream::valid_witnesses(rec, &[check.witnesses.clone(), heard].concat()),
-            None => Vec::new(),
-        };
+        let entry = settle_fetched(req.entry, &check);
         if seed_enabled() {
             catalog_add_raw(entry);
             announce();
@@ -2031,6 +2064,37 @@ pub async fn fetch_model(
         task_clear(&cid);
     });
     Json(json!({"ok": true, "fetching": true}))
+}
+
+/// Bring the entry a download was requested with into line with what the
+/// verified directory itself says, before it is cataloged and re-announced.
+/// The request is whatever the caller sent; the card inside the directory is
+/// bound to the CID.
+fn settle_fetched(mut entry: ModelEntry, check: &ContentCheck) -> ModelEntry {
+    // "Verified against the upstream hash" is a claim. Keep it only when it
+    // is part of what the origin signed; otherwise it is just a flag a peer
+    // set, and re-announcing it from here would launder it.
+    entry.verified = check.origin_ok && check.claims_verified;
+    if check.origin_ok {
+        entry.source = check.source.clone();
+    }
+    // Whether this is a mirror, and of what, is the card's to say: a signed
+    // origin cannot be relabelled a mirror by an announcement, nor a mirror
+    // passed off as somebody's publication. (An older card with no manifest
+    // says nothing either way, and the entry is left as it came.)
+    if check.manifest {
+        entry.upstream = check.upstream.clone();
+    }
+    // The upstream record comes from the card too, never from the request.
+    // Witnesses the caller passed along are other publishers' statements:
+    // kept when their signatures hold for that same record.
+    let heard = if entry.upstream_record == check.upstream_record { std::mem::take(&mut entry.witnesses) } else { Vec::new() };
+    entry.upstream_record = check.upstream_record.clone();
+    entry.witnesses = match &entry.upstream_record {
+        Some(rec) => upstream::valid_witnesses(rec, &[check.witnesses.clone(), heard].concat()),
+        None => Vec::new(),
+    };
+    entry
 }
 
 /// POST /api/ipfs/models/remove — unshare: unpin the CID + drop the catalog
@@ -2262,6 +2326,8 @@ pub async fn models_registry(State(_s): State<AppState>) -> Json<Value> {
             entry: ModelEntry,
             rank: (u8, i64, String),
             hosts: Vec<Value>,
+            /// Some announced copy of this CID is marked mature.
+            mature: bool,
         }
         let mut rows: HashMap<String, Acc> = HashMap::new();
         {
@@ -2274,9 +2340,10 @@ pub async fn models_registry(State(_s): State<AppState>) -> Json<Value> {
                             a.rank = rank;
                         }
                         a.hosts.push(host);
+                        a.mature |= e.card.nsfw;
                     }
                     None => {
-                        rows.insert(e.cid.clone(), Acc { entry: e.clone(), rank, hosts: vec![host] });
+                        rows.insert(e.cid.clone(), Acc { entry: e.clone(), rank, hosts: vec![host], mature: e.card.nsfw });
                     }
                 }
             };
@@ -2377,7 +2444,7 @@ pub async fn models_registry(State(_s): State<AppState>) -> Json<Value> {
                     fresh_pubs.push((id.clone(), a.entry.pub_name.clone()));
                 }
                 let sha = &a.entry.sha256;
-                if !sha.is_empty() && !trust.claims.contains_key(sha) && !fresh_claims.iter().any(|(k, _)| k == sha) {
+                if claims_weights(&a.entry) && !sha.is_empty() && !trust.claims.contains_key(sha) && !fresh_claims.iter().any(|(k, _)| k == sha) {
                     fresh_claims.push((sha.clone(), id.clone()));
                 }
             }
@@ -2410,8 +2477,9 @@ pub async fn models_registry(State(_s): State<AppState>) -> Json<Value> {
         let local_cids: std::collections::HashSet<String> = local.iter().map(|e| e.cid.clone()).collect();
         let mut out: Vec<Value> = rows
             .into_iter()
-            .map(|(cid, Acc { mut entry, hosts, .. })| {
+            .map(|(cid, Acc { mut entry, hosts, mature, .. })| {
                 upstream::scrub(&mut entry);
+                mark_mature_mirror(&mut entry, mature);
                 let witnesses = entry.upstream_record.as_ref().map(|rec| witnessed.tally(rec));
                 let host_count = hosts.len();
                 let star_count = starrers.get(&cid).map(|s| s.len()).unwrap_or(0);
@@ -2454,7 +2522,7 @@ pub async fn models_registry(State(_s): State<AppState>) -> Json<Value> {
                 let earlier = trust
                     .claims
                     .get(&entry.sha256)
-                    .filter(|c| !id.is_empty() && c.key != id)
+                    .filter(|c| claims_weights(&entry) && !id.is_empty() && c.key != id)
                     .map(|c| json!({"key": c.key, "fp": c.key.get(..12).unwrap_or(&c.key), "first_seen_ms": c.first_seen_ms}));
                 let origin = json!({
                     "key": id,
@@ -2567,6 +2635,26 @@ pub async fn models_registry(State(_s): State<AppState>) -> Json<Value> {
     .await
     .unwrap_or_else(|_| json!({"ok": false, "err": "registry task failed"}));
     Json(v)
+}
+
+/// Whether announcing this entry is a claim to have published its weights. A
+/// mirror is not: the key that signs a mirror's entry only says "this Orb
+/// seeds it", and many Orbs sign the same mirror. So a mirror is neither
+/// remembered as the first to offer some weights nor flagged as a
+/// re-publication of whoever was.
+fn claims_weights(entry: &ModelEntry) -> bool {
+    entry.upstream.is_empty()
+}
+
+/// A mirror has no origin whose word settles how it is described: each Orb
+/// that announces it describes it itself, and the description is not part of
+/// the CID. So for a mirror, "mature" is taken from ANY announced copy — a
+/// copy that leaves the mark off cannot un-hide the model for viewers who
+/// have not opted in. A signed publication keeps its own publisher's word.
+fn mark_mature_mirror(entry: &mut ModelEntry, any_copy_says_mature: bool) {
+    if !entry.upstream.is_empty() && any_copy_says_mature {
+        entry.card.nsfw = true;
+    }
 }
 
 /// GET /api/ipfs/models/karma — this Orb's Model Karma (bytes served vs
@@ -2899,6 +2987,7 @@ pub async fn publish_model(State(_s): State<AppState>, Json(req): Json<PublishRe
         let spec = ShareSpec {
             name: req.name, file, card, verified: false, source: String::new(), upstream: String::new(), identity: req.sign_identity,
             provider_record: None,
+            card_in_dir: None,
         };
         match finalize_share(&dir, spec, &known) {
             Ok(entry) => {
@@ -2915,6 +3004,21 @@ pub async fn publish_model(State(_s): State<AppState>, Json(req): Json<PublishRe
     .await
     .unwrap_or_else(|_| json!({"ok": false, "err": "publish task failed"}));
     Json(v)
+}
+
+/// Why a mirror cannot be edited, or None for anything that is not one. An
+/// edit rebuilds the directory and signs it as this Orb's own publication —
+/// which would turn the same bytes every other Orb seeds into a separate copy
+/// under this Orb's name.
+fn mirror_edit_refusal(entry: &ModelEntry) -> Option<String> {
+    if entry.upstream.is_empty() {
+        return None;
+    }
+    Some(if entry.upstream_record.is_some() {
+        "a mirror cannot be edited: it is the same directory on every Orb that holds it. To publish your own version of this model, import it again with “This is my own work” ticked.".to_string()
+    } else {
+        "a mirror cannot be edited: it is the same directory on every Orb that holds it.".to_string()
+    })
 }
 
 #[derive(Deserialize)]
@@ -2955,6 +3059,9 @@ pub async fn edit_model(State(_s): State<AppState>, Json(req): Json<EditReq>) ->
         // name on it, so it is only allowed for what this Orb shared itself.
         if !is_mine(&old) {
             return json!({"ok": false, "err": "only its publisher can edit a model — this one is a mirror of someone else's. (If it is yours but unsigned, sign it first.)"});
+        }
+        if let Some(why) = mirror_edit_refusal(&old) {
+            return json!({"ok": false, "err": why});
         }
         // The current card's manifest, if it has one, so the edited card can
         // carry a correct one too (weights hashes reused, sidecars re-hashed).
@@ -3303,13 +3410,20 @@ fn hf_download(
 #[derive(Deserialize)]
 pub struct ImportHfReq {
     pub url: String,
+    /// False (the default): share it as a mirror of what HuggingFace
+    /// published, the same directory on every Orb. True: the operator says
+    /// this repository is their own work, and it is published under this
+    /// Orb's signature and their identity.
+    #[serde(default)]
+    pub own: bool,
 }
 
 /// POST /api/ipfs/models/import-hf — import a model straight from HuggingFace:
-/// pull the weight file(s), the README (model card) and the author avatar,
+/// pull the weight file(s) and the README (model card) at one pinned commit,
 /// verify each weight's sha256 against the hash HuggingFace publishes (LFS
-/// oid), wrap it all in an IPFS directory, pin + catalog + announce it. Runs in
-/// the background; progress shows in /models tasks.
+/// oid), wrap it all in an IPFS directory, pin + catalog + announce it. Shared
+/// as a mirror unless `own` is set. Runs in the background; progress shows in
+/// /models tasks.
 pub async fn import_hf(State(_s): State<AppState>, Json(req): Json<ImportHfReq>) -> Json<Value> {
     if !read_config().enabled {
         return Json(json!({"ok": false, "err": "IPFS is off — enable it first"}));
@@ -3321,9 +3435,10 @@ pub async fn import_hf(State(_s): State<AppState>, Json(req): Json<ImportHfReq>)
     let model_name = repo.split('/').next_back().unwrap_or(&repo).to_string();
     let key = model_name.clone();
     let importing = key.clone();
+    let own = req.own;
     task_set(&key, "fetching model info…");
     tokio::task::spawn_blocking(move || {
-        if let Err(e) = do_import_hf(&repo, only_file, &model_name, &key) {
+        if let Err(e) = do_import_hf(&repo, only_file, &model_name, &key, own) {
             task_set(&key, &format!("error: {e}"));
         } else {
             task_clear(&key);
@@ -3385,7 +3500,68 @@ fn redact(msg: &str, secret: Option<&str>) -> String {
     }
 }
 
-fn do_import_hf(repo: &str, only_file: Option<String>, model_name: &str, key: &str) -> Result<(), String> {
+/// The card of a HuggingFace import. `pinned` keeps to what the repository
+/// itself says at the pinned commit — its README front matter, which the model
+/// info API hands back as `cardData` — and leaves out what HuggingFace works
+/// out around it (its own tag list, its guess at the pipeline): that can
+/// change while the commit stays the same, and a mirror's card must not. A
+/// pinned card never names an image.
+fn hf_card(meta: &Value, repo: &str, model_name: &str, primary_file: &str, readme: bool, image: &str, pinned: bool) -> ModelCard {
+    let none = json!({});
+    let card_data = meta.get("cardData").unwrap_or(&none);
+    let declared = card_data.get("pipeline_tag").and_then(|v| v.as_str());
+    let pipeline = if pinned { declared } else { meta.get("pipeline_tag").and_then(|v| v.as_str()).or(declared) }.unwrap_or("");
+    let license = card_data.get("license").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let base_model = card_data.get("base_model").and_then(|v| v.as_str()).map(String::from)
+        .or_else(|| card_data.get("base_model").and_then(|v| v.as_array()).and_then(|a| a.first()).and_then(|v| v.as_str()).map(String::from))
+        .unwrap_or_default();
+    let tags: Vec<String> = if pinned { card_data.get("tags") } else { meta.get("tags") }
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|t| t.as_str().map(String::from)).filter(|t| !t.contains(':') && t.len() < 24).take(8).collect())
+        .unwrap_or_default();
+    let ends = |ext: &str| primary_file.to_ascii_lowercase().ends_with(ext);
+    let format = if ends(".gguf") { "gguf" }
+        else if ends(".safetensors") { "safetensors" }
+        else if ends(".onnx") { "onnx" }
+        else { "" };
+    let quant = if format == "gguf" {
+        // e.g. "qwen2.5-0.5b-instruct-q4_k_m.gguf" → "q4_k_m": the last dash/dot
+        // token starting with q<digit>.
+        let low = primary_file.to_ascii_lowercase();
+        let stem = low.strip_suffix(".gguf").unwrap_or(&low);
+        stem.split(|c| c == '-' || c == '.')
+            .rev()
+            .find(|p| {
+                let b = p.as_bytes();
+                b.first() == Some(&b'q') && b.get(1).map(|c| c.is_ascii_digit()).unwrap_or(false)
+            })
+            .unwrap_or("")
+            .to_string()
+    } else {
+        String::new()
+    };
+    ModelCard {
+        kind: kind_from_pipeline(pipeline).to_string(),
+        base_model,
+        params: parse_params(model_name),
+        quant,
+        license,
+        description: format!("Imported from HuggingFace: {repo}"),
+        intended_use: String::new(),
+        tags,
+        format: format.to_string(),
+        image: if pinned { String::new() } else { image.to_string() },
+        readme,
+        ..Default::default()
+    }
+}
+
+/// `own` = the operator says this repository is their own work: publish it
+/// under this Orb's signature and their identity, as imports always were
+/// before. Otherwise it is shared as a mirror: nothing in the directory is
+/// specific to this Orb, so every Orb that imports the same commit with the
+/// same choice of files builds the same CID and seeds one swarm.
+fn do_import_hf(repo: &str, only_file: Option<String>, model_name: &str, key: &str, own: bool) -> Result<(), String> {
     let meta = hf_get_json(&format!("https://huggingface.co/api/models/{repo}"))?;
     // Pin the exact commit the default branch is at right now. The file list,
     // every download and the README are all read at this one revision, so a
@@ -3438,6 +3614,14 @@ fn do_import_hf(repo: &str, only_file: Option<String>, model_name: &str, key: &s
         picks.extend(pick.cloned());
     } else {
         picks.extend(entries.iter().filter(|(p, s, _)| is_weight(p) || is_sidecar(p, *s)).cloned());
+    }
+    // The model card travels with the weights: README.md at this same commit,
+    // when the repository has one of a sane size. It is a file of the import
+    // like any other — listed in the record, held to a hash, and required —
+    // rather than a best-effort extra, because a directory that holds it on
+    // one Orb and not on another is two different CIDs.
+    if !picks.iter().any(|(p, _, _)| p == "README.md") {
+        picks.extend(entries.iter().find(|(p, s, _)| p == "README.md" && *s > 0 && *s <= MAX_TEXT_BYTES as u64).cloned());
     }
     if !picks.iter().any(|(p, _, _)| is_weight(p)) {
         return Err("no weight files found in the repo".into());
@@ -3495,94 +3679,66 @@ fn do_import_hf(repo: &str, only_file: Option<String>, model_name: &str, key: &s
         .cloned()
         .unwrap_or_default();
 
-    // README (the model card) + author avatar — best-effort.
-    task_set(key, "fetching README + image…");
-    if let Ok(resp) = hf_agent().get(&format!("https://huggingface.co/{repo}/resolve/{commit}/README.md")).call() {
-        let mut text = String::new();
-        use std::io::Read;
-        if resp.into_reader().take(MAX_TEXT_BYTES as u64).read_to_string(&mut text).is_ok() && !text.is_empty() {
-            let _ = std::fs::write(dir.join("README.md"), text);
-        }
-    }
+    // The author's avatar, as the card picture — only for a publication of
+    // one's own. It is scraped from a web page, changes whenever the author
+    // changes it and can fail to load, so a mirror never carries it.
     let mut image_name = String::new();
-    if let Ok(resp) = hf_agent().get(&format!("https://huggingface.co/{repo}")).call() {
-        if let Ok(html) = resp.into_string() {
-            if let Some(url) = find_avatar_url(&html) {
-                let ext = url.rsplit('.').next().filter(|e| e.len() <= 4 && e.chars().all(|c| c.is_ascii_alphanumeric())).unwrap_or("jpg");
-                let name = format!("card-image.{}", safe_img_ext(ext));
-                if let Ok(r) = hf_agent().get(&url).call() {
-                    let mut bytes = Vec::new();
-                    use std::io::Read;
-                    if r.into_reader().take(MAX_IMAGE_BYTES as u64).read_to_end(&mut bytes).is_ok()
-                        && sniff_kind(&bytes[..bytes.len().min(16)]) == "image"
-                        && std::fs::write(dir.join(&name), &bytes).is_ok()
-                    {
-                        image_name = name;
+    if own {
+        task_set(key, "fetching the card image…");
+        if let Ok(resp) = hf_agent().get(&format!("https://huggingface.co/{repo}")).call() {
+            if let Ok(html) = resp.into_string() {
+                if let Some(url) = find_avatar_url(&html) {
+                    let ext = url.rsplit('.').next().filter(|e| e.len() <= 4 && e.chars().all(|c| c.is_ascii_alphanumeric())).unwrap_or("jpg");
+                    let name = format!("card-image.{}", safe_img_ext(ext));
+                    if let Ok(r) = hf_agent().get(&url).call() {
+                        let mut bytes = Vec::new();
+                        use std::io::Read;
+                        if r.into_reader().take(MAX_IMAGE_BYTES as u64).read_to_end(&mut bytes).is_ok()
+                            && sniff_kind(&bytes[..bytes.len().min(16)]) == "image"
+                            && std::fs::write(dir.join(&name), &bytes).is_ok()
+                        {
+                            image_name = name;
+                        }
                     }
                 }
             }
         }
     }
-
-    // Build the card from HF metadata.
-    let card_data = meta.get("cardData").cloned().unwrap_or_else(|| json!({}));
-    let pipeline = meta.get("pipeline_tag").and_then(|v| v.as_str())
-        .or_else(|| card_data.get("pipeline_tag").and_then(|v| v.as_str())).unwrap_or("");
-    let license = card_data.get("license").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let base_model = card_data.get("base_model").and_then(|v| v.as_str()).map(String::from)
-        .or_else(|| card_data.get("base_model").and_then(|v| v.as_array()).and_then(|a| a.first()).and_then(|v| v.as_str()).map(String::from))
-        .unwrap_or_default();
-    let tags: Vec<String> = meta.get("tags").and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|t| t.as_str().map(String::from)).filter(|t| !t.contains(':') && t.len() < 24).take(8).collect())
-        .unwrap_or_default();
-    let format = if ends(&primary_file, ".gguf") { "gguf" }
-        else if ends(&primary_file, ".safetensors") { "safetensors" }
-        else if ends(&primary_file, ".onnx") { "onnx" }
-        else { "" };
-    let quant = if format == "gguf" {
-        // e.g. "qwen2.5-0.5b-instruct-q4_k_m.gguf" → "q4_k_m": the last dash/dot
-        // token starting with q<digit>.
-        let low = primary_file.to_ascii_lowercase();
-        let stem = low.strip_suffix(".gguf").unwrap_or(&low);
-        stem.split(|c| c == '-' || c == '.')
-            .rev()
-            .find(|p| {
-                let b = p.as_bytes();
-                b.first() == Some(&b'q') && b.get(1).map(|c| c.is_ascii_digit()).unwrap_or(false)
-            })
-            .unwrap_or("")
-            .to_string()
-    } else {
-        String::new()
-    };
-
-    let card = ModelCard {
-        kind: kind_from_pipeline(pipeline).to_string(),
-        base_model,
-        params: parse_params(model_name),
-        quant,
-        license,
-        description: format!("Imported from HuggingFace: {repo}"),
-        intended_use: String::new(),
-        tags,
-        format: format.to_string(),
-        image: image_name,
-        readme: dir.join("README.md").exists(),
-        ..Default::default()
-    };
+    let readme = dir.join("README.md").exists();
 
     // Hold our own imports to the gate every peer applies on download — no
     // point sharing something each of them will quarantine and reject.
     inspect_model_dir(dir)?;
     task_set(key, "adding to IPFS…");
-    let spec = ShareSpec {
-        name: model_name.to_string(),
-        file: primary_file,
-        card,
-        verified,
-        source: format!("https://huggingface.co/{repo}"),
-        upstream: String::new(), identity: true,
-        provider_record: upstream::record_from_import("huggingface", repo, &commit, recorded).map(|r| (r, observed_ms)),
+    let provider_record = upstream::record_from_import("huggingface", repo, &commit, recorded).map(|r| (r, observed_ms));
+    let source = format!("https://huggingface.co/{repo}");
+    let spec = if own {
+        ShareSpec {
+            name: model_name.to_string(),
+            card: hf_card(&meta, repo, model_name, &primary_file, readme, &image_name, false),
+            file: primary_file,
+            verified,
+            source,
+            upstream: String::new(),
+            identity: true,
+            provider_record,
+            card_in_dir: None,
+        }
+    } else {
+        ShareSpec {
+            name: model_name.to_string(),
+            // The index entry describes the model as fully as before; the
+            // card inside the directory keeps to the pinned commit.
+            card: hf_card(&meta, repo, model_name, &primary_file, readme, "", false),
+            card_in_dir: Some(hf_card(&meta, repo, model_name, &primary_file, readme, "", true)),
+            file: primary_file,
+            verified,
+            source,
+            upstream: upstream::mirror_label("huggingface", repo, &commit),
+            // A mirror is nobody's publication: no name goes on it.
+            identity: false,
+            provider_record,
+        }
     };
     let entry = finalize_share(dir, spec, &known)?;
     // Gated/private weights stay on this Orb only. Seeding off does the same
@@ -3596,7 +3752,11 @@ fn do_import_hf(repo: &str, only_file: Option<String>, model_name: &str, key: &s
         }
         return Ok(());
     }
-    catalog_add(entry);
+    if own {
+        catalog_add(entry);
+    } else {
+        catalog_add_mirror(entry);
+    }
     Ok(())
 }
 
@@ -3684,7 +3844,58 @@ fn ollama_manifest(host: &str, ns: &str, model: &str, tag: &str) -> Result<(Valu
     Ok((manifest, digest))
 }
 
-fn do_import_ollama(reference: &str, model_name: &str, key: &str) -> Result<(), String> {
+/// True when `bytes` are the blob an Ollama layer digest ("sha256:<hex>") names.
+fn layer_digest_matches(bytes: &[u8], digest: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    digest.strip_prefix("sha256:").is_some_and(|want| want.eq_ignore_ascii_case(&hex::encode(Sha256::digest(bytes))))
+}
+
+/// One small text layer of an Ollama manifest (the license, the system
+/// prompt), fetched by its digest and held to it. `Ok(None)` when the manifest
+/// has no such layer, or lists one too large to be text. A layer the manifest
+/// does list must arrive intact: what it says goes into the shared directory,
+/// and a directory that has it on one Orb and not on another is two CIDs.
+fn ollama_text_layer(host: &str, ns: &str, model: &str, layers: &[Value], media_type: &str, token: Option<&str>) -> Result<Option<String>, String> {
+    let Some(layer) = layers.iter().find(|l| l.get("mediaType").and_then(|v| v.as_str()) == Some(media_type)) else {
+        return Ok(None);
+    };
+    let digest = layer.get("digest").and_then(|v| v.as_str()).unwrap_or("");
+    if layer.get("size").and_then(|v| v.as_u64()).unwrap_or(0) > MAX_TEXT_BYTES as u64 {
+        return Ok(None);
+    }
+    let what = media_type.rsplit('.').next().unwrap_or("text");
+    let mut req = hf_agent().get(&format!("https://{host}/v2/{ns}/{model}/blobs/{digest}"));
+    if let Some(t) = token {
+        req = req.set("Authorization", &format!("Bearer {t}"));
+    }
+    let resp = req.call().map_err(|e| format!("could not fetch the model's {what} from the registry: {e}"))?;
+    let mut bytes = Vec::new();
+    {
+        use std::io::Read;
+        resp.into_reader()
+            .take(MAX_TEXT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("read the model's {what}: {e}"))?;
+    }
+    if !layer_digest_matches(&bytes, digest) {
+        return Err(format!("the model's {what} does not match the digest the registry lists for it — nothing was shared"));
+    }
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+/// The README an Ollama import gets: where it came from and, when the model
+/// ships one, its system prompt. Made only from the reference and a layer of
+/// the pinned manifest, so it is the same text wherever it is built.
+fn ollama_readme(model_name: &str, ns: &str, model: &str, tag: &str, system: Option<&str>) -> String {
+    let mut readme = format!("# {model_name}\n\nImported from Ollama: `{ns}/{model}:{tag}`\n");
+    if let Some(sys) = system {
+        readme.push_str(&format!("\n## System prompt\n\n{sys}\n"));
+    }
+    readme
+}
+
+/// See `do_import_hf` for what `own` chooses.
+fn do_import_ollama(reference: &str, model_name: &str, key: &str, own: bool) -> Result<(), String> {
     let (ns, model, tag) = parse_ollama_ref(reference)?;
     let host = "registry.ollama.ai";
     task_set(key, "resolving Ollama manifest…");
@@ -3708,7 +3919,8 @@ fn do_import_ollama(reference: &str, model_name: &str, key: &str) -> Result<(), 
 
     let leaf = format!("{model}-{tag}.gguf");
     let blob_url = format!("https://{host}/v2/{ns}/{model}/blobs/{digest}");
-    let (sha, received) = hf_download(&blob_url, &dir.join(&leaf), key, &leaf, size, 0, source_token("ollama").as_deref())?;
+    let token = source_token("ollama");
+    let (sha, received) = hf_download(&blob_url, &dir.join(&leaf), key, &leaf, size, 0, token.as_deref())?;
     // The layer digest IS the blob's SHA-256; a mismatch means these are not
     // the model's bytes, so stop rather than share them marked "unverified".
     if !expected_sha.is_empty() && !expected_sha.eq_ignore_ascii_case(&sha) {
@@ -3716,19 +3928,14 @@ fn do_import_ollama(reference: &str, model_name: &str, key: &str) -> Result<(), 
     }
     let verified = !expected_sha.is_empty();
 
-    // Small text layers → license + a README from the system prompt.
-    let fetch_text = |mt: &str| -> Option<String> {
-        let l = find_layer(mt)?;
-        let d = l.get("digest").and_then(|v| v.as_str())?;
-        hf_agent().get(&format!("https://{host}/v2/{ns}/{model}/blobs/{d}")).call().ok()?.into_string().ok()
-    };
-    let license = fetch_text("application/vnd.ollama.image.license").unwrap_or_default();
+    // Small text layers → license + a README from the system prompt. Each is
+    // named by digest in the pinned manifest and held to that digest.
+    task_set(key, "fetching the license and system prompt…");
+    let license = ollama_text_layer(host, &ns, &model, &layers, "application/vnd.ollama.image.license", token.as_deref())?.unwrap_or_default();
     let license_short: String = license.lines().next().unwrap_or("").chars().take(64).collect();
-    let mut readme = format!("# {model_name}\n\nImported from Ollama: `{ns}/{model}:{tag}`\n");
-    if let Some(sys) = fetch_text("application/vnd.ollama.image.system") {
-        readme.push_str(&format!("\n## System prompt\n\n{sys}\n"));
-    }
-    let _ = std::fs::write(dir.join("README.md"), &readme);
+    let system = ollama_text_layer(host, &ns, &model, &layers, "application/vnd.ollama.image.system", token.as_deref())?;
+    std::fs::write(dir.join("README.md"), ollama_readme(model_name, &ns, &model, &tag, system.as_deref()))
+        .map_err(|e| format!("write README: {e}"))?;
 
     let quant = tag.to_ascii_lowercase().split(|c| c == '-' || c == '.').rev()
         .find(|p| { let b = p.as_bytes(); b.first() == Some(&b'q') && b.get(1).map(|c| c.is_ascii_digit()).unwrap_or(false) })
@@ -3762,13 +3969,22 @@ fn do_import_ollama(reference: &str, model_name: &str, key: &str) -> Result<(), 
     )
     .map(|r| (r, observed_ms));
     let known: HashMap<String, String> = [(leaf.clone(), sha)].into_iter().collect();
+    // Everything on this card already comes from the reference and the pinned
+    // manifest, so a mirror's directory carries the same card as the entry.
     let spec = ShareSpec {
-        name: model_name.to_string(), file: leaf, card, verified, source, upstream: String::new(), identity: true,
+        name: model_name.to_string(), file: leaf, card, verified, source,
+        upstream: if own { String::new() } else { upstream::mirror_label("ollama", &format!("{ns}/{model}:{tag}"), &manifest_digest) },
+        identity: own,
         provider_record,
+        card_in_dir: None,
     };
     let entry = finalize_share(dir, spec, &known)?;
     let cid = entry.cid.clone();
-    catalog_add(entry);
+    if own {
+        catalog_add(entry);
+    } else {
+        catalog_add_mirror(entry);
+    }
     if !seed_enabled() {
         retain_private(&cid, model_name);
     }
@@ -3778,6 +3994,9 @@ fn do_import_ollama(reference: &str, model_name: &str, key: &str) -> Result<(), 
 #[derive(Deserialize)]
 pub struct ImportOllamaReq {
     pub reference: String,
+    /// See `ImportHfReq::own`.
+    #[serde(default)]
+    pub own: bool,
 }
 
 /// POST /api/ipfs/models/import-ollama — import a model from the Ollama registry:
@@ -3795,9 +4014,10 @@ pub async fn import_ollama(State(_s): State<AppState>, Json(req): Json<ImportOll
     let model_name = if tag == "latest" { model } else { format!("{model}-{tag}") };
     let key = model_name.clone();
     let importing = key.clone();
+    let own = req.own;
     task_set(&key, "fetching model info…");
     tokio::task::spawn_blocking(move || {
-        if let Err(e) = do_import_ollama(&reference, &model_name, &key) {
+        if let Err(e) = do_import_ollama(&reference, &model_name, &key, own) {
             task_set(&key, &format!("error: {e}"));
         } else {
             task_clear(&key);
@@ -3850,7 +4070,26 @@ pub(super) fn civitai_leaf(name: &str) -> String {
     if n.is_empty() { "model.safetensors".to_string() } else { n }
 }
 
-fn do_import_civitai(reference: &str, model_name_hint: &str, key: &str) -> Result<(), String> {
+/// What a Civitai mirror is called: the name of the file it holds, without its
+/// extension. Civitai's own title for the model can be edited at any time, and
+/// a mirror's directory may only hold what stays the same; the title goes on
+/// the index entry's description instead.
+fn civitai_mirror_name(leaf: &str) -> String {
+    let stem = leaf.rsplit_once('.').map(|(s, _)| s).unwrap_or(leaf).trim_matches(|c| c == '.' || c == '_' || c == '-');
+    if stem.is_empty() { "civitai-model".to_string() } else { stem.to_string() }
+}
+
+/// The README of a Civitai mirror: which model and version it is, and where
+/// to read about it. The model's description is left on Civitai — it is the
+/// author's to edit, so it cannot be part of a directory that must not change.
+fn civitai_mirror_readme(name: &str, model_id: u64, version_id: u64) -> String {
+    format!(
+        "# {name}\n\nMirror of Civitai model {model_id}, version {version_id}.\n\nhttps://civitai.com/models/{model_id}?modelVersionId={version_id}\n"
+    )
+}
+
+/// See `do_import_hf` for what `own` chooses.
+fn do_import_civitai(reference: &str, model_name_hint: &str, key: &str, own: bool) -> Result<(), String> {
     let (model_id, version_id) = parse_civitai_ref(reference)?;
     let auth = source_token("civitai");
     task_set(key, "resolving Civitai model…");
@@ -3886,6 +4125,12 @@ fn do_import_civitai(reference: &str, model_name_hint: &str, key: &str) -> Resul
     let size = (file.get("sizeKB").and_then(|v| v.as_f64()).unwrap_or(0.0) * 1024.0) as u64;
     let expected_sha = file.get("hashes").and_then(|h| h.get("SHA256")).and_then(|v| v.as_str()).unwrap_or("").to_string();
     let vid = version.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+    // The model id comes from the version itself when the import was started
+    // from a version link.
+    let civitai_model = model_meta.get("id").and_then(|v| v.as_u64()).or_else(|| version.get("modelId").and_then(|v| v.as_u64()));
+    if !own && (civitai_model.is_none() || vid == 0) {
+        return Err("Civitai did not say which model and version this file belongs to, so it cannot be mirrored — nothing was imported".into());
+    }
     // Download URL — token as a query param survives Civitai's CDN redirect.
     let mut dl = file.get("downloadUrl").and_then(|v| v.as_str()).map(String::from)
         .unwrap_or_else(|| format!("https://civitai.com/api/download/models/{vid}"));
@@ -3920,9 +4165,12 @@ fn do_import_civitai(reference: &str, model_name_hint: &str, key: &str) -> Resul
 
     // Example GALLERY (up to 6) → card thumbnail + gallery-N.<ext> (best-effort;
     // may be mature for "red" models — the viewer's mature opt-in gates display).
+    // Only for a publication of one's own: the pictures are fetched one by
+    // one and any of them may fail, so two Orbs would not end up with the same
+    // set. A mirror carries none.
     let mut image_name = String::new();
     let mut gallery: Vec<String> = Vec::new();
-    if let Some(imgs) = version.get("images").and_then(|a| a.as_array()) {
+    if let Some(imgs) = version.get("images").and_then(|a| a.as_array()).filter(|_| own) {
         for (i, url) in imgs.iter().filter_map(|im| im.get("url").and_then(|v| v.as_str())).take(6).enumerate() {
             let ext = url.rsplit('.').next().filter(|e| e.len() <= 4 && e.chars().all(|c| c.is_ascii_alphanumeric())).unwrap_or("jpg");
             let name = format!("gallery-{}.{}", i + 1, safe_img_ext(ext));
@@ -3951,47 +4199,84 @@ fn do_import_civitai(reference: &str, model_name_hint: &str, key: &str) -> Resul
     let mut tags: Vec<String> = model_meta.get("tags").and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|t| t.as_str().map(String::from)).take(6).collect()).unwrap_or_default();
     if nsfw { tags.insert(0, "nsfw".into()); }
-    let readme = String::from_utf8(strip_html(model_meta.get("description").and_then(|v| v.as_str()).unwrap_or("")).into_bytes()).unwrap_or_default();
-    let _ = std::fs::write(dir.join("README.md"), format!("# {m_name}\n\nImported from Civitai: {reference}\n\n{readme}\n"));
-
-    let card = ModelCard {
-        kind: kind_from_civitai(m_type).to_string(),
-        base_model,
-        params: String::new(),
-        quant: String::new(),
-        license: String::new(),
-        description: format!("Imported from Civitai{}", if nsfw { " (mature content)" } else { "" }),
-        intended_use: String::new(),
-        tags,
-        format: "safetensors".into(),
-        image: image_name,
-        readme: true,
-        nsfw,
-        gallery,
+    // Either way the file is pinned to the model-version id. Without both
+    // ids there is nothing to re-check against, so no record is made.
+    let record = |leaf: &str, sha: &str| {
+        civitai_model.filter(|_| vid > 0).and_then(|mid| {
+            upstream::record_from_import("civitai", &mid.to_string(), &vid.to_string(), [(leaf.to_string(), received, sha.to_string(), verified)])
+        })
     };
-    let source = format!("https://civitai.com/models/{}", model_meta.get("id").and_then(|v| v.as_u64()).unwrap_or(vid));
+    let known: HashMap<String, String> = [(leaf.clone(), sha.clone())].into_iter().collect();
+    let (spec, name) = if own {
+        let readme = String::from_utf8(strip_html(model_meta.get("description").and_then(|v| v.as_str()).unwrap_or("")).into_bytes()).unwrap_or_default();
+        let _ = std::fs::write(dir.join("README.md"), format!("# {m_name}\n\nImported from Civitai: {reference}\n\n{readme}\n"));
+        let card = ModelCard {
+            kind: kind_from_civitai(m_type).to_string(),
+            base_model,
+            params: String::new(),
+            quant: String::new(),
+            license: String::new(),
+            description: format!("Imported from Civitai{}", if nsfw { " (mature content)" } else { "" }),
+            intended_use: String::new(),
+            tags,
+            format: "safetensors".into(),
+            image: image_name,
+            readme: true,
+            nsfw,
+            gallery,
+        };
+        let source = format!("https://civitai.com/models/{}", model_meta.get("id").and_then(|v| v.as_u64()).unwrap_or(vid));
+        let spec = ShareSpec {
+            name: m_name.clone(), file: leaf.clone(), card, verified, source, upstream: String::new(), identity: true,
+            provider_record: record(&leaf, &sha).map(|r| (r, observed_ms)),
+            card_in_dir: None,
+        };
+        (spec, m_name.clone())
+    } else {
+        let mid = civitai_model.unwrap_or(0);
+        let name = civitai_mirror_name(&leaf);
+        std::fs::write(dir.join("README.md"), civitai_mirror_readme(&name, mid, vid)).map_err(|e| format!("write README: {e}"))?;
+        // What Civitai says about the model today — its title, type, base
+        // model, tags, whether it is mature — describes it in the index. None
+        // of it is pinned by a version id, so none of it goes in the directory.
+        let card = ModelCard {
+            kind: kind_from_civitai(m_type).to_string(),
+            base_model,
+            description: format!("Civitai: {m_name}{}", if nsfw { " (mature content)" } else { "" }),
+            tags,
+            format: "safetensors".into(),
+            readme: true,
+            nsfw,
+            ..Default::default()
+        };
+        let pinned = ModelCard {
+            kind: "other".into(),
+            description: format!("Mirror of Civitai model {mid}, version {vid}"),
+            format: "safetensors".into(),
+            readme: true,
+            ..Default::default()
+        };
+        let spec = ShareSpec {
+            name: name.clone(), file: leaf.clone(), card, verified,
+            source: format!("https://civitai.com/models/{mid}?modelVersionId={vid}"),
+            upstream: upstream::mirror_label("civitai", &mid.to_string(), &vid.to_string()),
+            identity: false,
+            provider_record: record(&leaf, &sha).map(|r| (r, observed_ms)),
+            card_in_dir: Some(pinned),
+        };
+        (spec, name)
+    };
     inspect_model_dir(dir)?;
     task_set(key, "adding to IPFS…");
-    // Pinned to the model-version id. The model id comes from the version
-    // itself when the import was started from a version link. Without both
-    // ids there is nothing to re-check against, so no record is made.
-    let civitai_model = model_meta.get("id").and_then(|v| v.as_u64()).or_else(|| version.get("modelId").and_then(|v| v.as_u64()));
-    let provider_record = civitai_model
-        .filter(|_| vid > 0)
-        .and_then(|mid| {
-            upstream::record_from_import("civitai", &mid.to_string(), &vid.to_string(), [(leaf.clone(), received, sha.clone(), verified)])
-        })
-        .map(|r| (r, observed_ms));
-    let known: HashMap<String, String> = [(leaf.clone(), sha)].into_iter().collect();
-    let spec = ShareSpec {
-        name: m_name.clone(), file: leaf, card, verified, source, upstream: String::new(), identity: true,
-        provider_record,
-    };
     let entry = finalize_share(dir, spec, &known)?;
     let cid = entry.cid.clone();
-    catalog_add(entry);
+    if own {
+        catalog_add(entry);
+    } else {
+        catalog_add_mirror(entry);
+    }
     if !seed_enabled() {
-        retain_private(&cid, &m_name);
+        retain_private(&cid, &name);
     }
     Ok(())
 }
@@ -4014,6 +4299,9 @@ fn strip_html(s: &str) -> String {
 #[derive(Deserialize)]
 pub struct ImportCivitaiReq {
     pub reference: String,
+    /// See `ImportHfReq::own`.
+    #[serde(default)]
+    pub own: bool,
 }
 
 /// POST /api/ipfs/models/import-civitai — import a generative model from Civitai
@@ -4029,9 +4317,10 @@ pub async fn import_civitai(State(_s): State<AppState>, Json(req): Json<ImportCi
     }
     let key = format!("civitai-{}", new_draft_id());
     let importing = key.clone();
+    let own = req.own;
     task_set(&key, "fetching model info…");
     tokio::task::spawn_blocking(move || {
-        if let Err(e) = do_import_civitai(&reference, "Civitai model", &key) {
+        if let Err(e) = do_import_civitai(&reference, "Civitai model", &key, own) {
             task_set(&key, &format!("error: {e}"));
         } else {
             task_clear(&key);
@@ -4244,6 +4533,7 @@ pub fn share_vendor_file(
         upstream: upstream.to_string(),
         identity: true,
         provider_record: None,
+        card_in_dir: None,
     };
     let entry = finalize_share(staging.path(), spec, &HashMap::new())?;
     let cid = entry.cid.clone();
@@ -4416,7 +4706,7 @@ mod tests {
             card: ModelCard { kind: "llm".into(), format: "gguf".into(), ..Default::default() },
             verified: true,
             source: "https://example.test/m".into(),
-            upstream: String::new(), identity: true, provider_record: None,
+            upstream: String::new(), identity: true, provider_record: None, card_in_dir: None,
         }
     }
 
@@ -4442,6 +4732,10 @@ mod tests {
         assert!(c.claims_verified);
         assert_eq!(c.source, "https://example.test/m");
     }
+
+    /// SHA-256 of the model-card.json a mirror gets for the fixed inputs of
+    /// `mirrored()`. See the test that uses it before changing it.
+    const MIRROR_CARD_SHA256: &str = "050a713de8f2c449a2cda60df45925775eba720fa783ca5fc141eb7ca740b2fd";
 
     /// What an importer hands over: the provider published a SHA-256 for the
     /// weights and none for the tokenizer.
@@ -4539,6 +4833,255 @@ mod tests {
         let c = verify_model_dir(t.path(), &entry).unwrap();
         assert_eq!(c.upstream_record.as_ref().map(|r| r.repo.as_str()), Some("famous-lab/m"));
         assert!(c.witnesses.is_empty(), "nobody signed that they saw famous-lab publish these hashes");
+    }
+
+    // ── provider imports as mirrors ─────────────────────────────────────────
+
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    /// A HuggingFace import shared as a mirror, as `do_import_hf` builds it:
+    /// a full card for the index entry, a pinned one for the directory.
+    fn mirrored(tag: &str, seen_ms: i64) -> (Tmp, ModelEntry) {
+        let t = Tmp::new(tag);
+        t.put("model.gguf", b"GGUF-weights-go-here");
+        t.put("README.md", b"# hello");
+        t.put("sub/tokenizer.json", b"{}");
+        let sha = |rel: &str| sha256_file(&t.path().join(rel)).unwrap();
+        let rec = upstream::record_from_import(
+            "huggingface",
+            "org/m",
+            COMMIT,
+            vec![
+                ("model.gguf".to_string(), 20, sha("model.gguf"), true),
+                ("README.md".to_string(), 7, sha("README.md"), false),
+                ("sub/tokenizer.json".to_string(), 2, sha("sub/tokenizer.json"), false),
+            ],
+        )
+        .unwrap();
+        let meta = json!({
+            "pipeline_tag": "text-generation", "tags": ["transformers", "gguf", "region:us", "endpoints_compatible"],
+            "cardData": {"license": "apache-2.0", "base_model": "org/base", "tags": ["chat"]},
+        });
+        let s = ShareSpec {
+            name: "m".into(),
+            file: "model.gguf".into(),
+            card: hf_card(&meta, "org/m", "m", "model.gguf", true, "", false),
+            card_in_dir: Some(hf_card(&meta, "org/m", "m", "model.gguf", true, "", true)),
+            verified: true,
+            source: "https://huggingface.co/org/m".into(),
+            upstream: upstream::mirror_label("huggingface", "org/m", COMMIT),
+            identity: false,
+            provider_record: Some((rec, seen_ms)),
+        };
+        let entry = prepare_share(t.path(), s, &HashMap::new()).unwrap();
+        (t, entry)
+    }
+
+    #[test]
+    fn a_provider_mirror_is_the_same_directory_wherever_and_whenever_it_is_built() {
+        let (a, entry_a) = mirrored("ma", 1_760_000_000_000);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let (b, entry_b) = mirrored("mb", 1_790_000_000_000); // another Orb, weeks later
+        let (card_a, card_b) = (std::fs::read(a.path().join(CARD_FILE)).unwrap(), std::fs::read(b.path().join(CARD_FILE)).unwrap());
+        // Byte-identical cards over identical files → one CID, one swarm.
+        assert_eq!(card_a, card_b);
+
+        let doc: Value = serde_json::from_slice(&card_a).unwrap();
+        assert_eq!(doc["origin"]["upstream"], format!("huggingface:org/m@{COMMIT}"));
+        assert_eq!(doc["created_ms"], 0);
+        // Nothing of one Orb: no signature, no name, no time, no witness.
+        assert!(doc["origin"].get("sig").is_none() && doc["origin"].get("key").is_none());
+        assert!(doc.get("shared_by").is_none() && doc.get("witnesses").is_none());
+        // What the provider published is in it, file by file.
+        assert_eq!(doc["upstream_record"]["revision"], COMMIT);
+        assert_eq!(doc["upstream_record"]["files"].as_array().unwrap().len(), 3);
+        // The directory's card keeps to the pinned commit: the README's own
+        // tags and nothing HuggingFace computed around it.
+        assert_eq!(doc["card"]["tags"], json!(["chat"]));
+        assert_eq!(doc["card"]["kind"], "other");
+        assert_eq!(doc["card"]["license"], "apache-2.0");
+
+        // The index entry is this Orb's: a full description and its witness,
+        // with the time THIS Orb read the provider.
+        assert_eq!(entry_a.upstream, format!("huggingface:org/m@{COMMIT}"));
+        assert_eq!(entry_a.card.kind, "llm");
+        assert_eq!(entry_a.card.tags, ["transformers", "gguf", "endpoints_compatible"]);
+        assert_eq!((entry_a.witnesses.len(), entry_a.witnesses[0].observed_ms), (1, 1_760_000_000_000));
+        assert_eq!(entry_b.witnesses[0].observed_ms, 1_790_000_000_000);
+        assert_eq!(entry_a.upstream_record, entry_b.upstream_record);
+
+        // The card's exact bytes are part of the contract: any change to how a
+        // mirror card is written gives every later import a different CID than
+        // every earlier one. If this fails, that is what the change does.
+        assert_eq!(sha256_file(&a.path().join(CARD_FILE)).unwrap(), MIRROR_CARD_SHA256, "the mirror card format changed");
+    }
+
+    #[test]
+    fn a_downloaded_mirror_is_labelled_by_its_card_not_by_the_announcement() {
+        let (t, built) = mirrored("mfetch", 1_760_000_000_000);
+        let check = verify_model_dir(t.path(), &built).unwrap();
+        assert!(check.manifest && check.files_ok && !check.origin_ok);
+        assert_eq!(check.upstream, built.upstream);
+        assert_eq!(check.upstream_record, built.upstream_record);
+        assert!(check.witnesses.is_empty(), "a mirror's card carries no witness");
+
+        // As announced by the Orb that built it: the witness rides on the entry.
+        let kept = settle_fetched(built.clone(), &check);
+        assert_eq!(kept.upstream, built.upstream);
+        assert_eq!(kept.witnesses, built.witnesses);
+        // An announcement that hides that it is a mirror, or calls it a mirror
+        // of something else, is corrected from the card.
+        for claimed in ["", "hailo-model-zoo", "huggingface:famous/model@ffffffffffffffffffffffffffffffffffffffff"] {
+            let lied = ModelEntry { upstream: claimed.into(), ..built.clone() };
+            assert_eq!(settle_fetched(lied, &check).upstream, built.upstream, "{claimed:?}");
+        }
+        // And a signed publication cannot be relabelled a mirror.
+        let (t, own, _) = imported("mown");
+        let check = verify_model_dir(t.path(), &own).unwrap();
+        let lied = ModelEntry { upstream: "huggingface:org/m@0000000000000000000000000000000000000000".into(), ..own.clone() };
+        assert_eq!(settle_fetched(lied, &check).upstream, "");
+        // A witness passed along for some other record is not kept.
+        let mut other = built.clone();
+        other.upstream_record.as_mut().unwrap().revision = "f".repeat(40);
+        let (t2, _) = mirrored("mfetch2", 5);
+        let check = verify_model_dir(t2.path(), &built).unwrap();
+        assert!(settle_fetched(other, &check).witnesses.is_empty());
+    }
+
+    #[test]
+    fn the_pinned_card_ignores_what_the_provider_computes_around_the_commit() {
+        let meta = |pipeline: &str, tags: Value| json!({
+            "pipeline_tag": pipeline, "tags": tags,
+            "cardData": {"pipeline_tag": "text-generation", "license": "mit", "base_model": ["org/base", "org/other"], "tags": ["chat", "license:mit", "x".repeat(40)]},
+        });
+        let now = meta("text-generation", json!(["transformers", "gguf"]));
+        let later = meta("image-text-to-text", json!(["transformers", "gguf", "endpoints_compatible", "conversational"]));
+        let pinned = |m: &Value| serde_json::to_value(hf_card(m, "org/m", "Tiny-7B", "tiny-7b-q4_k_m.gguf", true, "card-image.png", true)).unwrap();
+        // HuggingFace changed its mind about the tags and the pipeline; the
+        // commit did not change, and neither does the pinned card.
+        assert_eq!(pinned(&now), pinned(&later));
+        let p = hf_card(&now, "org/m", "Tiny-7B", "tiny-7b-q4_k_m.gguf", true, "card-image.png", true);
+        assert_eq!((p.kind.as_str(), p.license.as_str(), p.base_model.as_str()), ("llm", "mit", "org/base"));
+        assert_eq!(p.tags, ["chat"]);
+        assert_eq!((p.params.as_str(), p.quant.as_str(), p.format.as_str()), ("7B", "q4_k_m", "gguf"));
+        assert_eq!(p.image, "", "a pinned card names no image");
+        // The full card follows the provider's current view, and may show a picture.
+        let full = hf_card(&later, "org/m", "Tiny-7B", "tiny-7b-q4_k_m.gguf", true, "card-image.png", false);
+        assert_eq!((full.kind.as_str(), full.image.as_str()), ("vlm", "card-image.png"));
+        assert_eq!(full.tags.len(), 4);
+        // A repository whose README declares nothing is still described, minimally.
+        let bare = hf_card(&json!({"pipeline_tag": "text-generation"}), "org/m", "m", "m.safetensors", false, "", true);
+        assert_eq!((bare.kind.as_str(), bare.format.as_str(), bare.readme), ("other", "safetensors", false));
+    }
+
+    #[test]
+    fn ollama_and_civitai_mirrors_are_built_only_from_what_is_pinned() {
+        // An Ollama text layer is held to the digest the manifest lists.
+        let text = b"You are a helpful assistant.";
+        let digest = {
+            use sha2::{Digest, Sha256};
+            format!("sha256:{}", hex::encode(Sha256::digest(text)))
+        };
+        assert!(layer_digest_matches(text, &digest));
+        assert!(layer_digest_matches(text, &digest.to_ascii_uppercase().replace("SHA256:", "sha256:")));
+        assert!(!layer_digest_matches(b"You are a harmful assistant.", &digest));
+        assert!(!layer_digest_matches(text, digest.trim_start_matches("sha256:")));
+        assert!(!layer_digest_matches(text, ""));
+        assert_eq!(
+            ollama_readme("tiny-1b", "library", "tiny", "1b", Some("Be brief.")),
+            "# tiny-1b\n\nImported from Ollama: `library/tiny:1b`\n\n## System prompt\n\nBe brief.\n"
+        );
+        assert_eq!(ollama_readme("tiny", "u", "tiny", "latest", None), "# tiny\n\nImported from Ollama: `u/tiny:latest`\n");
+
+        // A Civitai mirror is named after its file and says only which model
+        // and version it is: the title and description stay the author's.
+        assert_eq!(civitai_mirror_name("DreamExample_8_pruned.safetensors"), "DreamExample_8_pruned");
+        assert_eq!(civitai_mirror_name("a.b.safetensors"), "a.b");
+        assert_eq!(civitai_mirror_name("model"), "model");
+        assert_eq!(civitai_mirror_name(".safetensors"), "civitai-model");
+        assert_eq!(
+            civitai_mirror_readme("DreamExample_8_pruned", 4384, 128713),
+            "# DreamExample_8_pruned\n\nMirror of Civitai model 4384, version 128713.\n\nhttps://civitai.com/models/4384?modelVersionId=128713\n"
+        );
+        assert_eq!(upstream::mirror_label("civitai", "4384", "128713"), "civitai:4384@128713");
+        assert_eq!(
+            upstream::mirror_label("ollama", "library/tiny:1b", "sha256:ab"),
+            "ollama:library/tiny:1b@sha256:ab"
+        );
+        // Imports are mirrors unless the request says otherwise.
+        assert!(!serde_json::from_value::<ImportHfReq>(json!({"url": "org/m"})).unwrap().own);
+        assert!(!serde_json::from_value::<ImportOllamaReq>(json!({"reference": "tiny:1b"})).unwrap().own);
+        assert!(!serde_json::from_value::<ImportCivitaiReq>(json!({"reference": "4384"})).unwrap().own);
+        assert!(serde_json::from_value::<ImportHfReq>(json!({"url": "org/m", "own": true})).unwrap().own);
+    }
+
+    #[test]
+    fn importing_a_mirror_this_orb_already_holds_only_adds_its_witness() {
+        use ed25519_dalek::{Signer, SigningKey};
+        let (_t, built) = mirrored("mmerge", 2_000);
+        let rec = built.upstream_record.clone().unwrap();
+        // The copy this Orb downloaded earlier from another Orb: their name,
+        // their time, their signature, their witness.
+        let theirs = {
+            let sk = SigningKey::from_bytes(&[7u8; 32]);
+            upstream::Witness {
+                key: hex::encode(sk.verifying_key().to_bytes()),
+                observed_ms: 1_000,
+                sig: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, sk.sign(&rec.witness_bytes(1_000)).to_bytes()),
+                delegation: None,
+            }
+        };
+        let mut have = ModelEntry {
+            cid: "bafymirrorcid00".into(), name: "m".into(), added_at_ms: 42, pub_key: "ab".repeat(32), pub_sig: "theirs".into(),
+            upstream: built.upstream.clone(), upstream_record: Some(rec.clone()), witnesses: vec![theirs.clone()],
+            ..Default::default()
+        };
+        assert!(merge_mirror(&mut have, &built));
+        assert_eq!(have.witnesses.len(), 2);
+        assert_eq!(have.witnesses[0].key, crate::publisher::orb_pubkey()); // this Orb's own first
+        assert_eq!(have.witnesses[1], theirs);
+        // Everything that was theirs is untouched.
+        assert_eq!((have.added_at_ms, have.pub_sig.as_str(), have.pub_key.len()), (42, "theirs", 64));
+        // Doing it again changes nothing.
+        assert!(!merge_mirror(&mut have, &built));
+        assert_eq!(have.witnesses.len(), 2);
+        // An entry that came without a record gains the one this Orb just read.
+        let mut bare = ModelEntry { cid: "bafymirrorcid00".into(), name: "m".into(), ..Default::default() };
+        assert!(merge_mirror(&mut bare, &built));
+        assert_eq!((bare.upstream_record.as_ref(), bare.witnesses.len()), (Some(&rec), 1));
+        // A different record under the same CID cannot happen honestly; this
+        // Orb's witness is not attached to it.
+        let mut odd = have.clone();
+        odd.upstream_record.as_mut().unwrap().repo = "org/other".into();
+        let before = odd.witnesses.clone();
+        assert!(!merge_mirror(&mut odd, &built));
+        assert_eq!(odd.witnesses, before);
+    }
+
+    #[test]
+    fn a_mirror_cannot_be_edited_and_is_mature_if_any_copy_says_so() {
+        let (_t, mirror) = mirrored("medit", 5);
+        assert!(mirror_edit_refusal(&mirror).unwrap().contains("my own work"));
+        let vendor = ModelEntry { upstream: "hailo-model-zoo".into(), ..Default::default() };
+        let refusal = mirror_edit_refusal(&vendor).unwrap();
+        assert!(refusal.contains("cannot be edited") && !refusal.contains("my own work"));
+        let (_t, own, _) = imported("mine");
+        assert_eq!(mirror_edit_refusal(&own), None);
+
+        // No origin vouches for how a mirror is described, so one announcer
+        // leaving "mature" off does not un-hide it.
+        let mut m = mirror.clone();
+        mark_mature_mirror(&mut m, true);
+        assert!(m.card.nsfw);
+        let mut m = mirror.clone();
+        mark_mature_mirror(&mut m, false);
+        assert!(!m.card.nsfw);
+        // A signed publication keeps its own publisher's word.
+        let mut signed = own.clone();
+        mark_mature_mirror(&mut signed, true);
+        assert!(!signed.card.nsfw);
+        // Seeding a mirror is not a claim to have published its weights.
+        assert!(!claims_weights(&mirror) && !claims_weights(&vendor) && claims_weights(&own));
     }
 
     #[test]

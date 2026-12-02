@@ -105,7 +105,8 @@ account holder did. A verifier checks the first and must look at the second.
 
 `upstream_record` and `witnesses` are present only on a model imported from a
 provider (§10). They are not covered by the origin signature: the witness
-carries its own.
+carries its own. A mirror's card has the record and no witnesses: a witness
+names a key and a time, so for a mirror it travels on the catalog entry only.
 
 `verified` means the publisher checked every file against the hash `source`
 publishes. It is covered by the origin signature, so it is an *attributable
@@ -114,12 +115,46 @@ claim*, not a fact; a receiver keeps it only when the origin signature holds.
 Schema `/1` cards (no `files`, no `origin`) are still accepted: the receiver
 holds the primary file to the entry's `sha256` and shows the model as unsigned.
 
-**Vendor mirrors.** A byte-identical copy of a vendor's artifact (the Hailo
-model zoo) carries `"origin": {"upstream": "<vendor tag>", "signed_ms": 0}` with
-no signature, no `shared_by`, and `created_ms: 0`. Nothing in the card is
-specific to one node, and the directory is added with fixed parameters —
-CIDv1, raw leaves, `size-1048576` chunks, sha2-256 — so **every node that
-mirrors the same file produces the same CID** and they all seed one swarm.
+**Mirrors.** A mirror is a copy that is nobody's publication. Its card carries
+`"origin": {"upstream": "<label>", "signed_ms": 0}` with no signature, no
+`shared_by`, no `witnesses`, and `created_ms: 0`. Nothing in the card or the
+directory is specific to one node, and the directory is added with fixed
+parameters — CIDv1, raw leaves, `size-1048576` chunks, sha2-256 — so **every
+node that mirrors the same thing produces the same CID** and they all seed one
+swarm. The label says what is mirrored:
+
+| `origin.upstream` | A mirror of |
+|---|---|
+| a vendor tag, e.g. `hailo-model-zoo` | a vendor's artifact, byte for byte |
+| `directory:<publisher>` | a directory listing (§9) |
+| `<provider>:<repo>@<revision>` | what a provider published at one pinned revision (§10) |
+
+A mirror is not edited: an edit would be a different directory under the
+editor's own signature. The card is written as JSON with object keys in
+ascending order, two-space indentation, `": "` after each key, non-ASCII
+characters unescaped and no trailing newline. That exact form is part of what
+makes the CID the same.
+
+**Provider mirrors.** An import from a provider is a mirror unless the
+operator says the repository is their own work. Its label is
+`<provider>:<repo>@<revision>`, with the three values of its `upstream_record`.
+The directory holds the files that record names, a `README.md`, and the card:
+
+| | Name | `README.md` | Card `card` |
+|---|---|---|---|
+| huggingface | the last segment of the repository id | the repository's own, at the pinned commit, when it has one of at most 1 MiB (it is then a recorded file like any other) | `license`, `base_model`, `tags` and the pipeline from the README's front matter at that commit; `params`, `quant` and `format` from the file names |
+| ollama | `<model>`, or `<model>-<tag>` when the tag is not `latest`; the weights are `<model>-<tag>.gguf` | ``# <name>\n\nImported from Ollama: `<ns>/<model>:<tag>`\n``, then, when the manifest has a system layer, `\n## System prompt\n\n<its text>\n` | values from the reference (`<ns>/<model>`, the tag), plus the first line of the manifest's license layer, 64 characters at most |
+| civitai | the file's name without its extension | `# <name>\n\nMirror of Civitai model <id>, version <vid>.\n\nhttps://civitai.com/models/<id>?modelVersionId=<vid>\n` | `kind` `other`, `format` `safetensors`, a fixed description |
+
+A mirror's card names no image and carries no picture files. An Ollama text
+layer that goes into the directory is fetched by its digest and must match it.
+Which files of a HuggingFace repository are taken is the importer's choice;
+two imports land on the same CID only when they take the same files.
+
+What a provider says about a model outside the pinned revision — tags it
+computes, a title or description its author can edit, whether it is mature —
+is not in a mirror's directory. Each announcing node puts it in the `card` of
+its own catalog entry, which is not part of the CID.
 
 ## 4. Catalog entry (what is gossiped)
 
@@ -190,6 +225,12 @@ and an index is only as readable as the strictest parser that has to read it.
   to the signing key. At most 16 witnesses per entry. The 16 KiB entry limit
   includes them: a sender that would exceed it leaves out other publishers'
   witnesses first, then its own, then the record.
+- **Mirrors.** A mirror has no origin whose word settles how it is described,
+  so when several nodes announce the same mirror, treat it as mature if any
+  of their entries says so. After a download, take whether the model is a
+  mirror, and of what, from the card's `origin.upstream`, never from the
+  announcement: a signed publication cannot be relabelled a mirror, nor a
+  mirror passed off as someone's publication.
 - **Origin seeder.** A host is a model's origin seeder when its `orb_sig`
   verifies for `(orb_key, peer_id)` and that `orb_key` is the entry's
   `pub_key`.
@@ -218,7 +259,9 @@ verified itself (+15 each, up to 3); then other nodes mirroring the
 publisher's models; then stars, capped lowest. One failed verification caps
 the publisher at 5. Unsigned content scores 0. A node also remembers which
 identity it *first* saw offering a given weights hash and flags a later,
-different identity offering the same bytes as a re-publication.
+different identity offering the same bytes as a re-publication. A mirror
+(§3) is outside all of this: announcing one is not a claim to have published
+it, so it earns its announcer nothing and is never a re-publication.
 
 ## 8. BitTorrent alongside IPFS
 
@@ -331,7 +374,10 @@ discarded by the receiver.
 **Witnesses.** In an entry and in a card, each element of `witnesses` is
 `{key, observed_ms, sig, delegation?}`: one `aeon-witness/1` signature (§2)
 over the `upstream_record` beside it and that `observed_ms`. The importing Orb
-adds its own at import. An Orb that mirrors the model and later asks the
+adds its own at import: on its catalog entry, and — only when the import is
+published as the operator's own work rather than as a mirror (§3) — in the
+card as well. An Orb that imports a mirror it already holds adds its witness
+to the entry it has. An Orb that mirrors the model and later asks the
 provider itself, and finds the same hashes at the pinned revision, adds its
 own to its copy of the entry. A witness is credited like any other signature
 (§1).

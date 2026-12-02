@@ -36,6 +36,55 @@ export function repoLabel(record) {
   return record.provider === 'civitai' ? `model ${record.repo}` : record.repo;
 }
 
+/**
+ * Read a mirror label (an entry's `upstream`, a card's `origin.upstream`).
+ * Three kinds exist: a provider import ("<provider>:<repo>@<revision>"), a
+ * directory pull ("directory:<publisher>") and a vendor release (anything
+ * else, e.g. "hailo-model-zoo"). Null for a model that is not a mirror.
+ * @param {string | null | undefined} upstream
+ * @returns {{ kind: 'provider', provider: string, repo: string, revision: string } | { kind: 'directory' | 'vendor', name: string } | null}
+ */
+export function mirrorOf(upstream) {
+  const u = String(upstream ?? '');
+  if (!u) return null;
+  const m = /^(huggingface|ollama|civitai):(.+)@([^@]+)$/.exec(u);
+  if (m) return { kind: 'provider', provider: m[1], repo: m[2], revision: m[3] };
+  if (u.startsWith('directory:')) return { kind: 'directory', name: u.slice('directory:'.length) || 'unnamed' };
+  return { kind: 'vendor', name: u };
+}
+
+/**
+ * How a mirror is named and explained. A mirror is nobody's publication, and
+ * the wording must not suggest that the Orb announcing it made the model.
+ * @param {string | null | undefined} upstream
+ * @returns {{ name: string, detail: string, long: string }}
+ */
+export function mirrorSummary(upstream) {
+  const m = mirrorOf(upstream);
+  if (!m) return { name: '', detail: '', long: '' };
+  if (m.kind === 'provider') {
+    const p = providerName(m.provider);
+    const name = repoLabel(m);
+    return {
+      name,
+      detail: `mirror of ${p}, pinned at ${revisionLabel(m.provider)} ${shortRevision(m.revision)}`,
+      long: `A mirror of what ${p} published for ${name} at this ${revisionLabel(m.provider)}. It is nobody's publication: every Orb that imports the same ${revisionLabel(m.provider)} builds this same copy, and they all seed it together.`,
+    };
+  }
+  if (m.kind === 'directory') {
+    return {
+      name: m.name,
+      detail: 'pulled from a directory, checked against its listing',
+      long: `Pulled from a directory (publisher “${m.name}”) and checked file by file against its listing. A directory listing is not a signed origin.`,
+    };
+  }
+  return {
+    name: m.name,
+    detail: 'vendor release, mirrored',
+    long: `An unmodified mirror of a vendor release (${m.name}): every Orb that downloads the same file seeds this same copy.`,
+  };
+}
+
 /** What kind of thing the pinned revision is, per provider. @param {string} provider */
 export function revisionLabel(provider) {
   return provider === 'huggingface' ? 'commit' : provider === 'ollama' ? 'manifest' : provider === 'civitai' ? 'version' : 'revision';

@@ -779,6 +779,7 @@ fn do_pull(l: &Listing, key: &str) -> Result<(), String> {
         // A directory listing is not one of the providers an upstream record
         // is kept for; its own file list is the check (see above).
         provider_record: None,
+        card_in_dir: None,
     };
     let mut entry = finalize_share(staging.path(), spec, &known)?;
     entry.btih = l.btih.clone();
