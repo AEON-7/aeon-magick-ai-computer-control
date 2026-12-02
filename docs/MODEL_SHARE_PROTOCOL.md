@@ -378,3 +378,67 @@ it, or cannot be read, is reported and left as found. The chain shows an edit,
 an insertion or a removal anywhere except a cut at the very end, and it does
 not stop someone with full control of the node from rebuilding the whole file;
 what they cannot rebuild are witnesses other nodes already hold.
+
+## 11. Git Share (`aeon-repo/1`)
+
+The same network, for git repositories: snapshots on IPFS, a signed entry per
+snapshot, and a gossip index. It is a separate index from models, with its own
+topic and rendezvous block, so a node may take part in one, both or neither.
+
+- **Topic** `aeon-git-share/v1`. **Rendezvous** block
+  `{"protocol":"aeon-git-share","topic":"aeon-git-share/v1","v":1}\n`
+  (CID `bafkreibc5ebue7c6nhzyfomwech2xyo6loxkdqr3zazfppbpwlxoth6x6y`).
+  Announcements, sender checks, peer bindings and size limits are those of §5.
+- **A snapshot** is a bare repository prepared for git's plain-HTTP ("dumb")
+  protocol and added to IPFS with the fixed import parameters of §3. It holds
+  `HEAD`, `info/refs`, `packed-refs`, `refs/heads/**`, `refs/tags/**`,
+  `objects/info/packs`, pack files with their indexes, and loose objects —
+  nothing else. No configuration, hooks, logs, pull-request refs, issues or
+  settings. Stock git clones it from any IPFS gateway:
+  `git clone http://<gateway>/ipfs/<cid> <name>`.
+- **Only public repositories.** A publisher takes a snapshot the way a visitor
+  would: listing and fetching without credentials, so the forge's own access
+  control decides what can leave. A repository that stops being public stops
+  answering and is withdrawn.
+- **Refs digest.** `refs_sha256` is the SHA-256 of one line per branch and tag,
+  `<object id> <ref name>\n`, sorted by ref name. Peeled tag lines (`^{}`),
+  `HEAD` and every other namespace are left out. The same rule applied to a
+  snapshot's `info/refs` must give the same value.
+- **Signed statement**, by the publisher's Orb key (credited through a
+  delegation exactly as in §1):
+
+      aeon-repo/1\n<cid>\n<name>\n<refs_sha256>\n<updated_ms>
+
+  `name` is `owner/repo`. A separate domain from `aeon-publish/1`: a repository
+  entry cannot be replayed as a model, or the reverse.
+
+```json
+{ "cid": "", "name": "owner/repo", "kind": "git", "description": "",
+  "default_branch": "main", "head": "<commit id>",
+  "refs_sha256": "<hex64>", "refs_count": 0, "size_bytes": 0,
+  "added_at_ms": 0, "updated_ms": 0, "origin_label": "",
+  "pub_key": "", "pub_name": "", "pub_sig": "<base64>",
+  "delegation": { "user_key": "", "user_name": "", "orb_key": "", "issued_ms": 0, "sig": "" },
+  "previous": [ "<earlier snapshot CID>" ] }
+```
+
+- **Listing.** An entry is listed only when its signature verifies. Entries
+  are grouped by (credited identity, `name`); the one with the highest
+  `updated_ms` is current. `previous` names up to two earlier snapshots the
+  publisher still holds, so a mirror that is mid-update can finish.
+- **Mirroring.** A mirror pins the snapshot, reads `<cid>/info/refs`, and keeps
+  it only when the refs digest equals the signed `refs_sha256` — IPFS proves
+  the bytes are the CID's, the digest ties the CID to what the publisher
+  signed. It then re-announces the publisher's entry unchanged, and follows:
+  when a newer correctly signed entry for the same identity and name appears,
+  it fetches that, verifies it the same way, and drops the older pin. A mirror
+  never steps back to an entry older than the one it holds.
+- **Withdrawing.** A publisher that withdraws a repository unpins its
+  snapshots and stops announcing the entry. Nothing recalls copies that
+  mirrors already hold, and the publisher's own node keeps the blocks until
+  its next garbage collection.
+- **What a signature does and does not say.** It says this publisher offered
+  this snapshot of this name at that time. It does not say the code is safe,
+  and it does not prove the publisher wrote it. Git's own object ids make the
+  history self-checking once you trust a commit id.
+

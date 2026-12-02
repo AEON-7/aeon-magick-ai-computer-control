@@ -72,6 +72,17 @@
     "signed_text": "aeon-publish/1\nbafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi\nExample 1B Q4\nabababababababababababababababababababababababababababababababab\n1760000000000",
     "signer": "197f6b23e16c8532c6abc838facd5ea789be0c76b2920334039bfa8b3d368d61"
   },
+  "repo": {
+    "cid": "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+    "domain": "aeon-repo/1",
+    "name": "alice/example",
+    "refs_sha256": "aa5fe9138d11dff41b6b20edff7b96a4d2d12b2a319c78b5c356aab70ebb7357",
+    "refs_text": "2f1a6cbd0c9c2d8a1f3e4b5a69788796a5b4c3d2 refs/heads/main\n9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a291807 refs/tags/v1.0\n",
+    "sig": "bvEtt3N615MsEBQaInWHORIkbFQYITWEsTdPDshDc8BiN1dUQvjYOWO7Ab4B5UXo9rMv3C2RVqriXp05OXngAg==",
+    "signed_text": "aeon-repo/1\nbafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi\nalice/example\naa5fe9138d11dff41b6b20edff7b96a4d2d12b2a319c78b5c356aab70ebb7357\n1760000000005",
+    "signer": "197f6b23e16c8532c6abc838facd5ea789be0c76b2920334039bfa8b3d368d61",
+    "updated_ms": 1760000000005
+  },
   "witness": {
     "domain": "aeon-witness/1",
     "files": [

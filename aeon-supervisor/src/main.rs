@@ -142,6 +142,7 @@ async fn main() -> Result<()> {
     // what it publishes now and note the answer in the upstream history.
     // Metadata only; the first pass is at least half an hour after startup.
     tokio::spawn(ipfs::upstream::recheck_loop());
+    tokio::spawn(ipfs::gitshare::sync_loop());
 
     // Pi / host-appliance-only background tasks — skipped in the headless
     // server container (no WiFi captive portal, no host iptables/firewall,

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {
   compareToManifest, identityOf, manifestFromRelease, originSigningBytes, sortManifest,
-  verifyDelegation, verifyIdentityProof, verifyOrigin, verifyPeerBinding, verifyWitness, witnessSigningBytes,
+  verifyDelegation, verifyIdentityProof, verifyOrigin, verifyPeerBinding, verifyWitness, witnessSigningBytes, refsDigest, verifyRepo,
 } from '../src/shared/aeon-origin.js';
 
 // The vectors are read from a local fixtures folder when one exists, else from the Orb repo's docs/.
@@ -121,4 +121,20 @@ test('a witness verifies for the record it signed, and only for that', () => {
   for (const bad of [null, {}, { ...record, repo: 'a\nb' }, { ...record, files: [] }, { ...record, files: w.files.filter(f => f.hash_from === 'computed') }, { ...record, files: w.files.map(f => ({ ...f, hash_from: 'trust me' })) }]) {
     assert.equal(verifyWitness(bad, witness).ok, false);
   }
+});
+
+test('a repository entry binds snapshot, name, refs and time, and is not a model signature', () => {
+  const r = v.repo;
+  const entry = { cid: r.cid, name: r.name, refs_sha256: r.refs_sha256, updated_ms: r.updated_ms, pub_key: r.signer, pub_sig: r.sig };
+  assert.equal(verifyRepo(entry).ok, true);
+  assert.equal(verifyRepo(entry).identity, r.signer);
+  for (const change of [{ cid: r.cid.slice(0, -1) + 'x' }, { name: 'mallory/example' }, { refs_sha256: '00'.repeat(32) }, { updated_ms: r.updated_ms + 1 }]) {
+    assert.equal(verifyRepo({ ...entry, ...change }).ok, false);
+  }
+  // the model publication signature from the same key does not pass as a repository signature
+  assert.equal(verifyRepo({ ...entry, pub_sig: v.publication.sig }).ok, false);
+  // the digest comes from the refs themselves, however they are listed
+  const listed = r.refs_text.trim().split('\n').map(l => l.replace(' ', '\t'));
+  assert.equal(refsDigest(listed.join('\n') + '\n'), r.refs_sha256);
+  assert.equal(refsDigest([...listed].reverse().concat(['0'.repeat(40) + '\tHEAD', '1'.repeat(40) + '\trefs/pull/1/head', listed[1] + '^{}']).join('\n')), r.refs_sha256);
 });

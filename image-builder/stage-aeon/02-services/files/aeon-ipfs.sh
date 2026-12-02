@@ -27,6 +27,10 @@ API_PORT=5001
 # MUST stay in lockstep with aeon-modelshare. Bytes are JSON + trailing newline.
 RENDEZVOUS_CID=bafkreidgutrbna4c363izsplxfzimihkz2fv3svoewwqcdqfmtczzfm46i
 RENDEZVOUS_JSON='{"protocol":"aeon-model-share","topic":"aeon-model-share/v1","v":1}'
+# Git Share has its own index and so its own rendezvous block (`beacon git`).
+# MUST stay in lockstep with aeon-gitshare.service.
+GIT_RENDEZVOUS_CID=bafkreibc5ebue7c6nhzyfomwech2xyo6loxkdqr3zazfppbpwlxoth6x6y
+GIT_RENDEZVOUS_JSON='{"protocol":"aeon-git-share","topic":"aeon-git-share/v1","v":1}'
 # Absolute path to this script, so the systemd unit's ExecStartPre can call back
 # into it (aeon-ipfs prestart) to clear a stale lock before the daemon starts.
 SELF="$(readlink -f "$0" 2>/dev/null || echo /usr/local/bin/aeon-ipfs)"
@@ -488,10 +492,11 @@ cmd_findprovs() {
 # (modelshare does, every few minutes) so a node is findable without waiting
 # for the 22h reprovide cycle. Provide runs in the background.
 cmd_beacon() {
-  local cid
-  cid=$(printf '%s\n' "$RENDEZVOUS_JSON" | ipfs_cmd block put --cid-codec=raw --mhtype=sha2-256 --pin 2>/dev/null || true)
+  local cid json="$RENDEZVOUS_JSON" want="$RENDEZVOUS_CID"
+  if [ "${1:-}" = git ]; then json="$GIT_RENDEZVOUS_JSON"; want="$GIT_RENDEZVOUS_CID"; fi
+  cid=$(printf '%s\n' "$json" | ipfs_cmd block put --cid-codec=raw --mhtype=sha2-256 --pin 2>/dev/null || true)
   [ -n "$cid" ] || { log "beacon pin failed"; return 1; }
-  ( ipfs_cmd routing provide "$RENDEZVOUS_CID" >/dev/null 2>&1 || true ) &
+  ( ipfs_cmd routing provide "$want" >/dev/null 2>&1 || true ) &
   echo "$cid"
 }
 # Bitswap ledger (bytes served vs received) — powers the Model Karma gauge.
@@ -595,7 +600,7 @@ case "${1:-}" in
   addrs)   cmd_addrs ;;
   peers)   cmd_peers ;;
   findprovs) shift; cmd_findprovs "$@" ;;
-  beacon)  cmd_beacon ;;
+  beacon)  shift; cmd_beacon "$@" ;;
   bitswap-stat) cmd_bitswap_stat ;;
   pub)     shift; cmd_pub "$@" ;;
   sub)     shift; cmd_sub "$@" ;;
