@@ -2,8 +2,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  chainSummary, checkSummary, hashSource, headLabel, historyLine, isWeightFile, providerName, repoLabel, revisionLabel,
-  shortRevision, splitFiles, whoRecorded, witnessSummary,
+  chainSummary, checkSummary, hashSource, headLabel, historyLine, isWeightFile, mirrorOf, mirrorSummary, providerName,
+  repoLabel, revisionLabel, shortRevision, splitFiles, whoRecorded, witnessSummary,
 } from '../src/lib/upstream-view.js';
 
 const fmt = (ms) => `day-${ms}`;
@@ -138,4 +138,29 @@ test('names, revisions and the split of weights from the rest', () => {
   // Nothing that looks like weights: show everything rather than nothing.
   assert.equal(splitFiles({ ...record, files: [record.files[0]] }).weights.length, 1);
   assert.deepEqual(splitFiles(null), { weights: [], others: [] });
+});
+
+test('a mirror is named for what it mirrors, never as a publication', () => {
+  const rev = '0123456789abcdef0123456789abcdef01234567';
+  assert.deepEqual(mirrorOf(`huggingface:org/model@${rev}`), { kind: 'provider', provider: 'huggingface', repo: 'org/model', revision: rev });
+  // An Ollama tag and a digest both contain colons; the last "@" splits them.
+  assert.deepEqual(mirrorOf(`ollama:library/tiny:1b@sha256:${'ab'.repeat(32)}`), { kind: 'provider', provider: 'ollama', repo: 'library/tiny:1b', revision: `sha256:${'ab'.repeat(32)}` });
+  assert.deepEqual(mirrorOf('civitai:4384@128713'), { kind: 'provider', provider: 'civitai', repo: '4384', revision: '128713' });
+  assert.deepEqual(mirrorOf('directory:acme'), { kind: 'directory', name: 'acme' });
+  assert.deepEqual(mirrorOf('hailo-model-zoo'), { kind: 'vendor', name: 'hailo-model-zoo' });
+  // A provider nobody here knows is a vendor label, not a provider mirror.
+  assert.equal(mirrorOf('elsewhere:x@y').kind, 'vendor');
+  for (const none of ['', null, undefined]) assert.equal(mirrorOf(none), null);
+
+  const hf = mirrorSummary(`huggingface:org/model@${rev}`);
+  assert.equal(hf.name, 'org/model');
+  assert.equal(hf.detail, 'mirror of HuggingFace, pinned at commit 0123456789ab…');
+  assert.match(hf.long, /nobody's publication/);
+  assert.match(hf.long, /every Orb that imports the same commit builds this same copy/);
+  assert.equal(mirrorSummary('civitai:4384@128713').name, 'model 4384');
+  assert.equal(mirrorSummary('civitai:4384@128713').detail, 'mirror of Civitai, pinned at version 128713');
+  assert.equal(mirrorSummary('directory:acme').detail, 'pulled from a directory, checked against its listing');
+  assert.match(mirrorSummary('directory:acme').long, /not a signed origin/);
+  assert.equal(mirrorSummary('hailo-model-zoo').detail, 'vendor release, mirrored');
+  assert.deepEqual(mirrorSummary(''), { name: '', detail: '', long: '' });
 });

@@ -776,13 +776,13 @@ async fn dispatch_tool(state: &AppState, name: &str, args: &Value) -> Result<Val
             let st = axum::extract::State(state.clone());
             let v = match source.as_str() {
                 "huggingface" | "hf" => {
-                    crate::ipfs::import_hf(st, axum::Json(crate::ipfs::ImportHfReq { url: reference })).await
+                    crate::ipfs::import_hf(st, axum::Json(crate::ipfs::ImportHfReq { url: reference, own: false })).await
                 }
                 "ollama" => {
-                    crate::ipfs::import_ollama(st, axum::Json(crate::ipfs::ImportOllamaReq { reference })).await
+                    crate::ipfs::import_ollama(st, axum::Json(crate::ipfs::ImportOllamaReq { reference, own: false })).await
                 }
                 "civitai" => {
-                    crate::ipfs::import_civitai(st, axum::Json(crate::ipfs::ImportCivitaiReq { reference })).await
+                    crate::ipfs::import_civitai(st, axum::Json(crate::ipfs::ImportCivitaiReq { reference, own: false })).await
                 }
                 _ => axum::Json(json!({"ok": false, "err": "source must be huggingface | ollama | civitai"})),
             };

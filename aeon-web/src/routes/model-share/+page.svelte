@@ -6,8 +6,8 @@
   import { toast } from '$lib/toast';
   import { createScribble, personalEntropy, readDice, sha256Hex } from '$lib/entropy-collect.js';
   import {
-    chainSummary, checkSummary, hashSource, headLabel, historyLine, providerName, repoLabel, revisionLabel,
-    shortRevision, splitFiles, whoRecorded, witnessSummary,
+    chainSummary, checkSummary, hashSource, headLabel, historyLine, mirrorSummary, providerName, repoLabel,
+    revisionLabel, shortRevision, splitFiles, whoRecorded, witnessSummary,
   } from '$lib/upstream-view.js';
 
   // Intergalactic Model Share — a decentralized, censorship-resistant network of
@@ -279,6 +279,12 @@
     setTimeout(async () => { toggling = false; await load(); }, 1500);
   }
 
+  // How the three importers below share what they fetch. Off (the default):
+  // a mirror of what the provider published — nobody's publication, the same
+  // copy on every Orb that imports the same revision. On: the operator says
+  // the repository is their own work, and it is published under their name.
+  // Ticked for one import at a time; it switches itself off again.
+  let importAsOwn = false;
   async function importHf() {
     const url = hfUrl.trim();
     if (!url) return;
@@ -286,10 +292,10 @@
     try {
       const r = await api('/models/import-hf', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url }),
+        body: JSON.stringify({ url, own: importAsOwn }),
       });
       if (r && r.ok === false) err = r.err || 'import failed';
-      else hfUrl = '';
+      else { hfUrl = ''; importAsOwn = false; }
     } catch (e: any) { err = e?.message ?? 'import failed'; }
     hfBusy = false; await load();
   }
@@ -363,8 +369,6 @@
   }
 
   // A model pulled from a directory is recorded as a mirror named "directory:<publisher>".
-  const fromDirectory = (u?: string) => !!u && u.startsWith('directory:');
-  const upstreamName = (u?: string) => (u ?? '').replace(/^directory:/, '');
 
   async function importOllama() {
     const reference = ollamaRef.trim();
@@ -373,10 +377,10 @@
     try {
       const r = await api('/models/import-ollama', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ reference }),
+        body: JSON.stringify({ reference, own: importAsOwn }),
       });
       if (r && r.ok === false) err = r.err || 'import failed';
-      else ollamaRef = '';
+      else { ollamaRef = ''; importAsOwn = false; }
     } catch (e: any) { err = e?.message ?? 'import failed'; }
     ollamaBusy = false; await load();
   }
@@ -388,10 +392,10 @@
     try {
       const r = await api('/models/import-civitai', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ reference }),
+        body: JSON.stringify({ reference, own: importAsOwn }),
       });
       if (r && r.ok === false) err = r.err || 'import failed';
-      else civitaiRef = '';
+      else { civitaiRef = ''; importAsOwn = false; }
     } catch (e: any) { err = e?.message ?? 'import failed'; }
     civitaiBusy = false; await load();
   }
@@ -874,8 +878,7 @@
   const standing = (o?: Origin) => STANDING[o?.standing ?? 'unsigned'] ?? STANDING.unsigned;
   function originTitle(row: Row): string {
     const o = row.origin;
-    if (fromDirectory(o?.upstream)) return `Pulled from a directory (publisher “${upstreamName(o?.upstream)}”) and checked file by file against its listing. A directory listing is not a signed origin. Seeded by ${row.host_count ?? row.hosts.length} Orb(s).`;
-    if (o?.upstream) return `Mirror of ${o.upstream}: ${STANDING.mirror.label}. Seeded by ${row.host_count ?? row.hosts.length} Orb(s).`;
+    if (o?.upstream) return `${mirrorSummary(o.upstream).long} Seeded by ${row.host_count ?? row.hosts.length} Orb(s).`;
     if (!o?.signed) return STANDING.unsigned.label;
     const bits = [`Published by ${o.name || 'anon'} (key ${o.fp}${o.delegated ? ', signing through an Orb' : ''}) — ${standing(o).label}.`];
     bits.push(`Reputation ${o.reputation}/100.`);
@@ -1265,6 +1268,21 @@
         </div>
       {/if}
 
+      <!-- how the importers below share what they fetch: a mirror, unless it is the operator's own work -->
+      <label class="flex items-start gap-2 text-[12px] font-mono cursor-pointer rounded-md border px-3 py-2 {importAsOwn ? 'border-amber-500/40 bg-amber-500/5' : 'border-steel-700/70 bg-ink-900/40'}">
+        <input type="checkbox" class="mt-0.5 accent-amber-400" bind:checked={importAsOwn} />
+        <span class="min-w-0">
+          <span class={importAsOwn ? 'text-amber-300' : 'text-ink-200'}>This is my own work — publish the next import under my name</span>
+          <span class="block text-[11px] text-ink-500 leading-relaxed">
+            {#if importAsOwn}
+              The next import is published as yours: signed by this Orb, credited to your publisher identity if you are signed in, and editable afterwards. Tick this only for a repository you are the author of. It switches itself off after one import.
+            {:else}
+              Left off, an import is a <span class="text-sky-300">mirror</span> of what the provider published: nobody's publication, and the same copy on every Orb that imports the same revision, so they all seed it together. This Orb still signs that it saw the provider publish those hashes.
+            {/if}
+          </span>
+        </span>
+      </label>
+
       <!-- import straight from HuggingFace -->
       <div class="flex items-center gap-2 flex-wrap">
         <span class="text-lg">🤗</span>
@@ -1273,7 +1291,7 @@
                on:keydown={(e) => e.key === 'Enter' && importHf()} />
         <button class="btn text-sm px-4 py-2 rounded-md" on:click={importHf} disabled={hfBusy || !hfUrl.trim()}>{hfBusy ? 'Starting…' : 'Import'}</button>
       </div>
-      <p class="text-[11px] text-ink-600 -mt-2">Pulls the weights, the README + author image, and verifies each file's SHA-256 against the hash HuggingFace publishes.</p>
+      <p class="text-[11px] text-ink-600 -mt-2">Pulls the weights and the README at one pinned commit, and verifies each file's SHA-256 against the hash HuggingFace publishes.</p>
 
       <!-- import from Ollama -->
       <div class="flex items-center gap-2 flex-wrap">
@@ -1520,7 +1538,7 @@
               </button>
               <span class="text-ink-500" title="Orbs hosting this model across the network — wider adoption means faster, more resilient downloads">⬡ {row.host_count ?? row.hosts.length} {(row.host_count ?? row.hosts.length) === 1 ? 'orb' : 'orbs'}</span>
               {#if row.origin?.upstream}
-                <span class="{STANDING.mirror.cls}" title={originTitle(row)}>{STANDING.mirror.icon} {upstreamName(row.origin.upstream)}</span>
+                <span class="{STANDING.mirror.cls}" title={originTitle(row)}>{STANDING.mirror.icon} {mirrorSummary(row.origin.upstream).name}</span>
                 {#if row.entry.btih}<span class="text-ink-500" title="The same files are also seeded as a torrent">⇄ torrent</span>{/if}
               {:else if row.origin?.signed}
                 <span class="{standing(row.origin).cls}" title={originTitle(row)}>
@@ -1552,7 +1570,11 @@
                 <button class="btn-primary text-xs py-1 px-2.5 rounded inline-flex items-center gap-1"
                         on:click={() => openPush(row.entry)} title="Push this model to a connected system (DGX / gateway)">⇧ Push to server</button>
                 {#if row.local}
-                  <button class="ml-auto text-ink-400 hover:text-cursed-300" on:click={() => editModel(row)} title="Edit this model's card, image + README">edit</button>
+                  {#if row.origin?.upstream}
+                    <span class="ml-auto"></span>
+                  {:else}
+                    <button class="ml-auto text-ink-400 hover:text-cursed-300" on:click={() => editModel(row)} title="Edit this model's card, image + README">edit</button>
+                  {/if}
                   <a href={downloadUrl(row.entry)} class="text-ink-400 hover:text-cursed-300" title="Download the file from your gateway">save</a>
                   <button class="{confirmRemove === row.entry.cid ? 'text-red-400' : 'text-ink-500 hover:text-red-400'}" on:click={() => unshare(row.entry.cid)}>{confirmRemove === row.entry.cid ? 'sure?' : 'unshare'}</button>
                 {:else}
@@ -1699,7 +1721,7 @@
             <a href={detail.entry.source} target="_blank" rel="noreferrer" class="text-xs text-cursed-300 hover:underline font-mono break-all">{detail.entry.source.replace('https://', '')}</a>
           {/if}
         </div>
-        {#if detail.local}<button class="text-xs text-cursed-300 hover:underline shrink-0" on:click={() => detail && editModel(detail)}>edit</button>{/if}
+        {#if detail.local && !detail.origin?.upstream}<button class="text-xs text-cursed-300 hover:underline shrink-0" on:click={() => detail && editModel(detail)}>edit</button>{/if}
       </div>
       {#if c.description}<p class="text-sm text-ink-300 leading-relaxed">{c.description}</p>{/if}
       {#if c.gallery?.length && (!c.nsfw || matureOk)}
@@ -1726,7 +1748,7 @@
             <div class="min-w-0">
               <div class="text-ink-500 text-[10px] uppercase tracking-wide">origin</div>
               {#if o.upstream}
-                <div class="{STANDING.mirror.cls} truncate">{STANDING.mirror.icon} {upstreamName(o.upstream)}<span class="text-ink-500"> · {fromDirectory(o.upstream) ? 'pulled from a directory, checked against its listing' : 'vendor release, mirrored'}</span></div>
+                <div class="{STANDING.mirror.cls} truncate">{STANDING.mirror.icon} {mirrorSummary(o.upstream).name}<span class="text-ink-500"> · {mirrorSummary(o.upstream).detail}</span></div>
               {:else if o.signed}
                 <div class="{standing(o).cls} truncate">{standing(o).icon} {o.name || 'anon'}<span class="text-ink-500"> · {o.fp}</span></div>
               {:else}
@@ -1746,7 +1768,7 @@
             {/if}
           </div>
           <ul class="text-ink-400 space-y-0.5 leading-relaxed">
-            <li>{standing(o).label}</li>
+            <li>{o.upstream ? mirrorSummary(o.upstream).long : standing(o).label}</li>
             {#if o.signed && !o.upstream}
               <li>{o.seeder_online ? '● the original seeder is online now' : '○ the original seeder is not online — served by mirrors'}</li>
               {#if o.delegated}<li>signed by an Orb on this publisher's behalf</li>{/if}
@@ -1754,7 +1776,8 @@
             {#if o.content}
               <li class={o.content.files_ok ? 'text-emerald-300/80' : 'text-ink-400'}>
                 {#if o.content.origin_ok}✓ files matched the publisher's signed manifest on this Orb
-                {:else if o.content.upstream}✓ files match the manifest · unmodified mirror of {o.content.upstream}
+                {:else if o.content.upstream === 'local'}✓ this Orb built this copy itself, from files it checked as they arrived
+                {:else if o.content.upstream}✓ files match the mirror's manifest on this Orb: an unmodified copy
                 {:else if o.content.files_ok}✓ file hash matched what was advertised (older card, no signed manifest)
                 {:else}not yet checked against a manifest{/if}
               </li>

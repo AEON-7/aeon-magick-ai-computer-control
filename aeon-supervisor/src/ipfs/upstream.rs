@@ -180,6 +180,14 @@ impl UpstreamRecord {
     }
 }
 
+/// The label a provider import carries when it is shared as a mirror, in the
+/// card's `origin.upstream` and on the catalog entry:
+/// "<provider>:<repo>@<revision>". It names one exact revision, so every Orb
+/// that mirrors that revision writes the same label.
+pub(super) fn mirror_label(provider: &str, repo: &str, revision: &str) -> String {
+    format!("{provider}:{repo}@{revision}")
+}
+
 /// Build a record from what an import learned: each kept file with its size,
 /// the hash computed while it streamed in, and whether the provider published
 /// that hash. A file the provider gave no hash for is `computed`.

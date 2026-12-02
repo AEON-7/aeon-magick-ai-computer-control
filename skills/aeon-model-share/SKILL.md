@@ -67,7 +67,14 @@ Every import is pinned to one revision (the HuggingFace commit, the Ollama
 manifest digest, the Civitai version id) and keeps, per file, the SHA-256 the
 provider published — or, where it published none, the hash computed here,
 marked as computed. That record travels with the model, so it stays checkable
-if the provider later changes or removes it. The operator can ask the provider
+if the provider later changes or removes it.
+
+An import is shared as a **mirror**: nobody's publication, and the same
+directory (the same CID) on every Orb that imports the same revision, so they
+all seed one swarm. A mirror cannot be edited. The REST routes take
+`"own": true` for the one case where the operator is the repository's author
+and wants it published under their own name; `model_import` always mirrors,
+because putting the operator's name on something is the operator's decision. The operator can ask the provider
 again from the model's detail view ("Check again"); that is an admin-only
 route with no MCP tool.
 
