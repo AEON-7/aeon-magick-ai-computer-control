@@ -22,6 +22,7 @@ use std::sync::{Mutex, OnceLock};
 use crate::api::AppState;
 
 pub mod directory;
+pub mod gitshare;
 pub mod upstream;
 
 const CONFIG_TOML: &str = "/etc/aeon/ipfs.toml";

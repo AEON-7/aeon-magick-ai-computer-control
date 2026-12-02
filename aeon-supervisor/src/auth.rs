@@ -521,6 +521,9 @@ pub fn scope_allows(identity: &Identity, method: &Method, path: &str) -> bool {
         // IPFS node/gateway/pin management is a human-admin console over REST;
         // agents pin/add via the gated ipfs_* MCP tools.
         || path.starts_with("/api/ipfs/")
+        // The git forge and Git Share (what is published in the operator's
+        // name, and a container on this Orb) are a human-admin console.
+        || path.starts_with("/api/git/")
         // Mysterium node management (earnings + wallet-adjacent) is human-admin only.
         || path.starts_with("/api/mysterium/")
         // Lockdown + exposure controls are a human-admin failsafe.

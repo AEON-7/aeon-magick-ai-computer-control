@@ -36,6 +36,9 @@ install -m 0755 "${THIS_DIR}/files/aeon-modelshare"   "${ROOTFS_DIR}/usr/local/b
 # Model Share's BitTorrent side: pull a directory listing from a torrent swarm
 # and seed it back. Off until the first pull.
 install -m 0755 "${THIS_DIR}/files/aeon-torrent.sh"   "${ROOTFS_DIR}/usr/local/bin/aeon-torrent"
+# Git Share: an optional git forge in a container, and git repositories on IPFS.
+# Off until the operator starts it.
+install -m 0755 "${THIS_DIR}/files/aeon-forge.sh"     "${ROOTFS_DIR}/usr/local/bin/aeon-forge"
 # Well-known Model Share rendezvous beacon (same CID on every Orb). aeon-ipfs
 # also writes this at `up`; baking it means a fresh image has the bytes on disk
 # even before the daemon starts.

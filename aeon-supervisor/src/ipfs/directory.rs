@@ -81,7 +81,7 @@ fn write_dirs(dirs: &[Directory]) -> std::io::Result<()> {
 }
 
 /// Printable text, control characters dropped, cut to `max` characters.
-fn clean_text(s: &str, max: usize) -> String {
+pub(super) fn clean_text(s: &str, max: usize) -> String {
     s.chars().filter(|c| !c.is_control()).take(max).collect::<String>().trim().to_string()
 }
 
@@ -169,7 +169,7 @@ impl Listing {
     }
 }
 
-fn is_hex(s: &str, len: usize) -> bool {
+pub(super) fn is_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -560,7 +560,7 @@ fn space_check(total: u64) -> Result<(), String> {
 /// step. The torrent folder belongs to an unprivileged service that handles
 /// data from strangers; the supervisor runs as root and must not be steered
 /// out of that folder by something planted in it.
-fn open_nofollow(base: &Path, rel: &str) -> Result<std::fs::File, String> {
+pub(super) fn open_nofollow(base: &Path, rel: &str) -> Result<std::fs::File, String> {
     use std::os::unix::io::{AsRawFd, FromRawFd};
     let mut cur = std::fs::File::open(base).map_err(|e| format!("open {}: {e}", base.display()))?;
     let parts: Vec<&str> = rel.split('/').collect();

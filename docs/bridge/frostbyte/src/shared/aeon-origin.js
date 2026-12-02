@@ -7,7 +7,7 @@
  * so it verifies the same whether the bytes arrived over IPFS or BitTorrent —
  * which is what lets the first seeder be checked on either network.
  */
-import { createPublicKey, verify as cryptoVerify } from 'node:crypto';
+import { createHash, createPublicKey, verify as cryptoVerify } from 'node:crypto';
 
 const HEX64 = /^[a-f0-9]{64}$/i;
 const SPKI_ED25519 = Buffer.from('302a300506032b6570032100', 'hex');
@@ -147,6 +147,38 @@ export function verifyPeerBinding({ orbKey, peerId, orbSig }) {
  * block inside arbitrary pasted text and returns its fields when the
  * signature is the key's own; null otherwise. It cannot tell WHERE the block
  * was posted — that half of the check belongs to the caller. */
+/** SHA-256 over "<object id> <ref>\n" for every branch and tag, sorted by ref
+ * name. `text` is `git ls-remote` output or a repository's `info/refs`
+ * ("<object id>\t<ref>" per line); peeled tags, HEAD and other namespaces are
+ * left out. */
+export function refsDigest(text) {
+  const refs = new Map();
+  for (const line of String(text).split('\n')) {
+    const tab = line.indexOf('\t');
+    if (tab < 0) continue;
+    const oid = line.slice(0, tab).trim().toLowerCase();
+    const name = line.slice(tab + 1).trim();
+    if (!/^([a-f0-9]{40}|[a-f0-9]{64})$/.test(oid)) continue;
+    if (!/^refs\/(heads|tags)\//.test(name) || name.endsWith('^{}') || /[\s\x00-\x1f]/.test(name)) continue;
+    refs.set(name, oid);
+  }
+  const lines = [...refs.keys()].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))).map(n => `${refs.get(n)} ${n}\n`);
+  return createHash('sha256').update(lines.join(''), 'utf8').digest('hex');
+}
+
+/** A Git Share entry (`aeon-repo/1`): this publisher offered this snapshot of
+ * `name`, with these branches and tags, at `updated_ms`. */
+export function verifyRepo(entry) {
+  const { cid, name, refs_sha256: refs, updated_ms: at, pub_key: key, pub_sig: sig, delegation } = entry || {};
+  const bad = { ok: false, signer: '', identity: '', delegated: false };
+  if (typeof cid !== 'string' || !/^[A-Za-z0-9]{10,128}$/.test(cid)) return bad;
+  if (typeof name !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(name)) return bad;
+  if (!HEX64.test(refs || '') || !Number.isSafeInteger(at)) return bad;
+  if (!verifyEd25519(key, Buffer.from(`aeon-repo/1\n${cid}\n${name}\n${refs}\n${at}`, 'utf8'), sig)) return bad;
+  const identity = identityOf(key, delegation);
+  return { ok: true, signer: key, identity, delegated: identity !== key };
+}
+
 export function verifyIdentityProof(text) {
   if (typeof text !== 'string' || text.length > 16384) return null;
   const m = text.match(/-----BEGIN AEON IDENTITY PROOF-----\s*([\s\S]*?)-----END AEON IDENTITY PROOF-----/);

@@ -43,7 +43,7 @@ import threading
 import time
 import unicodedata
 
-TOPIC = "aeon-model-share/v1"
+TOPIC = os.environ.get("AEON_SHARE_TOPIC", "aeon-model-share/v1")
 # Overridable so the logic can be exercised off-device (see tests).
 SCRIPT = os.environ.get("AEON_IPFS_SCRIPT", "/usr/local/bin/aeon-ipfs")
 MODELS_DIR = os.environ.get("AEON_MODELS_DIR", "/var/lib/aeon/ipfs-models")
@@ -55,14 +55,19 @@ STARS = os.path.join(MODELS_DIR, "stars.json")  # CIDs this Orb starred (gossipe
 # Written by the supervisor: this Orb's signing key vouching for its own peer
 # id. Copied into each announcement so other Orbs can recognize this host as
 # the ORIGIN seeder of the models that key signed.
-BINDING = os.path.join(MODELS_DIR, "orb-binding.json")
+# The signed peer binding is one per Orb, whichever index this copy serves.
+BINDING = os.environ.get("AEON_SHARE_BINDING", os.path.join(MODELS_DIR, "orb-binding.json"))
 FLEET_TOML = "/etc/aeon/fleet.toml"
-ANNOUNCE_FLAG = os.path.join(RUN_DIR, "modelshare-announce")
-SUBFILE = os.path.join(RUN_DIR, "modelshare-sub.ndjson")
+# Which index this copy serves: "modelshare" (default) or "gitshare".
+SHARE_NAME = os.environ.get("AEON_SHARE_NAME", "modelshare")
+ANNOUNCE_FLAG = os.path.join(RUN_DIR, SHARE_NAME + "-announce")
+SUBFILE = os.path.join(RUN_DIR, SHARE_NAME + "-sub.ndjson")
 
 # Same bytes / CID as aeon-ipfs.sh RENDEZVOUS_* — Amino findprovs of this CID
 # is the WAN directory of live Magick Orbs.
-RENDEZVOUS_CID = "bafkreidgutrbna4c363izsplxfzimihkz2fv3svoewwqcdqfmtczzfm46i"
+RENDEZVOUS_CID = os.environ.get("AEON_SHARE_RENDEZVOUS", "bafkreidgutrbna4c363izsplxfzimihkz2fv3svoewwqcdqfmtczzfm46i")
+# Extra argument for `aeon-ipfs beacon`, naming which rendezvous block to pin.
+BEACON_ARGS = [a for a in [os.environ.get("AEON_SHARE_BEACON", "")] if a]
 
 ANNOUNCE_EVERY = 60       # seconds between periodic re-announcements
 DISCOVER_EVERY = 45       # seconds between DHT rendezvous lookups
@@ -100,7 +105,7 @@ _IPV4_RE = re.compile(r"(\d+\.\d+\.\d+\.\d+)")
 
 
 def log(*a):
-    print("aeon-modelshare:", *a, file=sys.stderr, flush=True)
+    print("aeon-%s:" % SHARE_NAME, *a, file=sys.stderr, flush=True)
 
 
 def now_ms():
@@ -1219,7 +1224,7 @@ def beacon_loop():
     while True:
         ok = False
         try:
-            r = sh("beacon", timeout=40)
+            r = sh("beacon", *BEACON_ARGS, timeout=40)
             cid = (r.stdout or "").strip().splitlines()[-1] if (r.stdout or "").strip() else ""
             if r.returncode == 0 and cid.startswith("ba"):
                 log("rendezvous beacon", cid)

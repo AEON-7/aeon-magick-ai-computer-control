@@ -353,6 +353,14 @@ pub fn publication_digest(cid: &str, name: &str, sha256: &str, created_ms: i64) 
     format!("aeon-publish/1\n{cid}\n{name}\n{sha256}\n{created_ms}").into_bytes()
 }
 
+/// `aeon-repo/1` — a publisher's statement about one snapshot of a git
+/// repository shared on Git Share: this CID is `name` as of `updated_ms`, and
+/// its branches and tags hash to `refs_sha256`. A separate domain from
+/// `aeon-publish/1`, so a repository entry can never be replayed as a model.
+pub fn repo_digest(cid: &str, name: &str, refs_sha256: &str, updated_ms: i64) -> Vec<u8> {
+    format!("aeon-repo/1\n{cid}\n{name}\n{refs_sha256}\n{updated_ms}").into_bytes()
+}
+
 /// Verify a publication signature (pubkey hex, message, base64 signature).
 pub fn verify(pubkey_hex: &str, msg: &[u8], sig_b64: &str) -> bool {
     let Ok(pk) = hex::decode(pubkey_hex) else { return false };
@@ -877,6 +885,14 @@ mod tests {
 
         let (cid, name, sha, added) = ("bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi", "Example 1B Q4", "ab".repeat(32), 1_760_000_000_000_i64);
         let publication = publication_digest(cid, name, &sha, added);
+        // One snapshot of a repository with two refs; `refs_sha256` is the
+        // SHA-256 of "<object id> <ref name>\n" lines sorted by ref name.
+        let refs_text = "2f1a6cbd0c9c2d8a1f3e4b5a69788796a5b4c3d2 refs/heads/main\n9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a291807 refs/tags/v1.0\n";
+        let refs_sha = {
+            use sha2::{Digest, Sha256};
+            hex::encode(Sha256::digest(refs_text.as_bytes()))
+        };
+        let repo = repo_digest(cid, "alice/example", &refs_sha, 1_760_000_000_005);
 
         let delegation = issue_delegation(&user, "alice", &orb_pk, 1_760_000_000_001);
         let delegation_bytes = delegation_digest(&user_pk, &orb_pk, delegation.issued_ms);
@@ -951,10 +967,16 @@ mod tests {
                 "files": record_files.iter().map(|(p, s, h, from)| json!({"path": p, "size": s, "sha256": h, "hash_from": from})).collect::<Vec<_>>(),
                 "signed_text": text(&witness), "signer": orb_pk, "sig": sign(&orb, &witness),
             },
+            "repo": {
+                "domain": "aeon-repo/1",
+                "cid": cid, "name": "alice/example", "refs_text": refs_text, "refs_sha256": refs_sha,
+                "updated_ms": 1_760_000_000_005_i64,
+                "signed_text": text(&repo), "signer": orb_pk, "sig": sign(&orb, &repo),
+            },
         });
 
         // Self-consistency: everything in the vector verifies.
-        for section in ["publication", "delegation", "origin", "peer_binding", "identity_proof", "witness"] {
+        for section in ["publication", "delegation", "origin", "peer_binding", "identity_proof", "witness", "repo"] {
             let s = &v[section];
             assert!(
                 verify(s["signer"].as_str().unwrap(), s["signed_text"].as_str().unwrap().as_bytes(), s["sig"].as_str().unwrap()),

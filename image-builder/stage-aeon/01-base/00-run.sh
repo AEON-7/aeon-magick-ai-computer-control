@@ -40,6 +40,7 @@ apt-get install -y --no-install-recommends \
     clamav \
     clamav-freshclam \
     transmission-daemon \
+    podman crun conmon netavark aardvark-dns \
     unattended-upgrades
 # transmission-daemon is the BitTorrent side of Model Share. It is driven by
 # aeon-torrent under its own user, unit and settings, and stays off until the

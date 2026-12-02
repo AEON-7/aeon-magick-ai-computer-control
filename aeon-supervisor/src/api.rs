@@ -577,6 +577,22 @@ pub fn build_router(cfg: Config) -> Router {
         .route("/ipfs/directory/search", get(crate::ipfs::directory::search))
         .route("/ipfs/directory/pull", post(crate::ipfs::directory::pull))
         .route("/ipfs/torrents", get(crate::ipfs::directory::torrents))
+        // Git Share: a self-hosted git forge, and public repositories on IPFS.
+        .route("/git/status", get(crate::ipfs::gitshare::status))
+        .route("/git/forge/enable", post(crate::ipfs::gitshare::forge_enable))
+        .route("/git/forge/disable", post(crate::ipfs::gitshare::forge_disable))
+        .route("/git/forge/settings", post(crate::ipfs::gitshare::forge_settings))
+        .route("/git/forge/admin", post(crate::ipfs::gitshare::forge_admin))
+        .route("/git/forge/onion", post(crate::ipfs::gitshare::forge_onion))
+        .route("/git/share/enable", post(crate::ipfs::gitshare::share_enable))
+        .route("/git/share/disable", post(crate::ipfs::gitshare::share_disable))
+        .route("/git/repos", get(crate::ipfs::gitshare::repos))
+        .route("/git/repos/share", post(crate::ipfs::gitshare::repo_share))
+        .route("/git/repos/unshare", post(crate::ipfs::gitshare::repo_unshare))
+        .route("/git/repos/sync", post(crate::ipfs::gitshare::repo_sync))
+        .route("/git/network", get(crate::ipfs::gitshare::network))
+        .route("/git/mirror", post(crate::ipfs::gitshare::mirror))
+        .route("/git/unmirror", post(crate::ipfs::gitshare::unmirror))
         // Upstream hash records: what a provider published for an imported
         // model, this Orb's history of asking it again, and the re-check.
         .route("/ipfs/models/upstream", get(crate::ipfs::upstream::get_upstream))
